@@ -26,11 +26,17 @@ const conn = new Connection(CONFIG.rpc, "confirmed");
 const usd = (v, d = 0) => "$" + v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 async function stats() {
   try {
-    const infos = await conn.getMultipleAccountsInfo([Q.POOL, ...Q.ORACLE_KEYS]);
-    const px = Q.MARKETS.map((_, i) => (infos[i + 1] ? Q.decodePyth(infos[i + 1].data).price : 0));
+    const live = Q.MARKETS.filter((m) => m.live !== false);
+    const [infos, { quotes }] = await Promise.all([conn.getMultipleAccountsInfo([Q.POOL]), Q.fetchPrices(live.map((m) => m.feed)).catch(() => ({ quotes: new Map() }))]);
     const d = (v) => (v > 1000 ? 0 : v >= 1 ? 2 : Math.min(9, 2 - Math.floor(Math.log10(v))));
-    const items = Q.MARKETS.map((m, i) => `<span>${m.sym}<b>${px[i] ? usd(px[i], d(px[i])) : "—"}</b></span>`).join("");
-    $("sTick").innerHTML = `<div class="trail">${items}${items}</div>`;
+    const fmt = (m, v) => (m.cls === 1 ? v.toFixed(v > 20 ? 2 : 4) : usd(v, d(v)));
+    const shown = live.filter((m) => quotes.get(m.feed));
+    if (shown.length) {
+      const items = shown.map((m) => `<span>${m.sym}<b>${fmt(m, quotes.get(m.feed).quote)}</b></span>`).join("");
+      $("sTick").innerHTML = `<div class="trail">${items}${items}</div>`;
+    }
+    const sol = quotes.get(Q.MARKETS[0].feed)?.quote || 0;
+    const px = [sol];
     if (infos[0]?.data.length === Q.POOL_LEN) {
       const p = Q.decodePool(infos[0].data);
       const rent = await conn.getMinimumBalanceForRentExemption(Q.POOL_LEN);

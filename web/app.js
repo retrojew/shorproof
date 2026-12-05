@@ -7,24 +7,44 @@ import { tween } from "./fx.js";
 const $ = (id) => document.getElementById(id);
 const conn = new Connection(CONFIG.rpc, "confirmed");
 const EXPL = (k, t = "tx") => `https://explorer.solana.com/${t}/${k}?cluster=${CONFIG.cluster}`;
-const ERR = { 6000: "bad instruction data", 6001: "bad account", 6002: "bad oracle account", 6003: "oracle price is stale", 6004: "bad signature", 6005: "price moved past your limit", 6006: "not enough margin", 6007: "pool can't cover that payout", 6008: "open-interest cap reached for this market", 6009: "account is healthy", 6010: "unauthorized", 6011: "math overflow" };
+const ERR = { 6000: "bad instruction data", 6001: "bad account", 6002: "bad price update", 6003: "price is stale or the market is closed", 6004: "bad signature", 6005: "price moved past your limit", 6006: "not enough margin", 6007: "pool can't cover that payout", 6008: "open-interest cap reached for this market", 6009: "account is healthy", 6010: "unauthorized", 6011: "math overflow", 6012: "max 8 open positions", 6013: "market is not active" };
+const MK = Q.MARKETS;
+const WATCH = ["SOL", "BTC", "ETH", "XRP", "BNB", "HYPE", "DOGE", "EUR/USD", "USD/JPY", "XAU", "XAG", "QQQ", "TSLA", "PYTH", "USD/CNH"];
 
 const S = {
   m: 0, side: 1, wallet: null, walletPk: null, burner: null,
   seed: null, kr: null, acct: null, acctLamports: 0, rent: 0, pool: null, poolLamports: 0, poolRent: 0,
-  prices: Q.MARKETS.map(() => 0), oracles: Q.MARKETS.map(() => null), lastSig: null, busy: false,
+  quotes: new Map(), prices: MK.map(() => 0), mkts: MK.map(() => null), lastSig: null, busy: false,
+  pick: { q: "", cls: -1 }, scan: new Map(),
 };
 
 // ---------- utils ----------
 const fmtUsd = (v, d = 2) => (v < 0 ? "-$" : "$") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
 const pxDec = (v) => (v >= 1000 ? 2 : v >= 10 ? 3 : v >= 1 || !(v > 0) ? 4 : Math.min(10, 3 - Math.floor(Math.log10(v))));
+const fxDec = (v) => (v > 20 ? 3 : 5);
+const fmtQuote = (m, v) => (m.cls === 1 ? v.toFixed(fxDec(v)) : fmtUsd(v, pxDec(v)));
 const fmtQty = (q) => { const a = Math.abs(q); return a >= 1000 ? a.toLocaleString("en-US", { maximumFractionDigits: 0 }) : a.toFixed(a < 1 ? 5 : 3); };
-const isStale = (o) => !o || Date.now() / 1000 - o.publishTime > (S.pool?.maxStale || 86400);
-const fmtPx = (v) => fmtUsd(v, pxDec(v));
 const fmtSol = (l) => (l / LAMPORTS_PER_SOL).toLocaleString("en-US", { maximumFractionDigits: 4 }) + " SOL";
 const short = (s) => s.slice(0, 4) + "…" + s.slice(-4);
 const signedUsd = (v) => `<span class="${v >= 0 ? "up" : "down"}">${v >= 0 ? "+" : ""}${fmtUsd(v)}</span>`;
-const ago = (t) => { const s = Math.max(0, Date.now() / 1000 - t); return s < 90 ? `${Math.round(s)}s` : s < 5400 ? `${Math.round(s / 60)}m` : `${(s / 3600).toFixed(1)}h`; };
+const ago = (t) => { const s = Math.max(0, Date.now() / 1000 - t); return s < 90 ? `${Math.round(s)}s` : s < 5400 ? `${Math.round(s / 60)}m` : s < 172800 ? `${(s / 3600).toFixed(1)}h` : `${Math.round(s / 86400)}d`; };
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+/** Display quote for market i (USD/JPY shows yen per dollar). */
+const quoteOf = (i) => S.quotes.get(MK[i].feed)?.quote || 0;
+/** live (tradable), closed (session closed / stale), nofeed (this deployment's Pyth key isn't entitled). */
+function status(i) {
+  const m = MK[i];
+  if (m.live === false) return "nofeed";
+  const q = S.quotes.get(m.feed);
+  if (!q) return S.quotesLoaded ? "nofeed" : "loading";
+  if (q.session === "closed" || Date.now() / 1000 - q.ts > (S.pool?.maxStale || 30)) return "closed";
+  return "live";
+}
+const STATUS = { live: "Live", closed: "Closed", nofeed: "No feed access", loading: "…" };
+/** Side as the trader sees it: long USD/JPY = short the yen base. */
+const viewSide = (m, qty) => (m.invert ? -Math.sign(qty) : Math.sign(qty));
+const baseUnit = (m) => (m.invert ? m.sym.split("/")[1] : m.sym.split("/")[0]);
+
 function toast(msg, err = false) {
   const t = $("toast"); t.textContent = msg; t.className = "toast" + (err ? " err" : "");
   clearTimeout(t._h); t._h = setTimeout(() => t.classList.add("hidden"), 5200);
@@ -80,22 +100,44 @@ async function connect() {
   log(`Gas wallet <a href="${EXPL(S.walletPk.toBase58(), "address")}" target="_blank">${short(S.walletPk.toBase58())}</a> connected. It pays fees and can't move funds.`);
   render();
 }
-async function sendTx(ixs, label, onSent) {
-  if (!S.walletPk) await connect();
-  // v0 transaction: the 12 oracle accounts resolve through the lookup table, keeping signed orders under 1,232 bytes.
-  const { tx, blockhash, lastValidBlockHeight } = await Q.buildTx(conn, S.walletPk, ixs, await Q.lookupTable(conn));
-  let raw;
-  if (S.burner) { tx.sign([S.burner]); raw = tx.serialize(); }
-  else raw = (await S.wallet.signTransaction(tx)).serialize();
-  const sig = await conn.sendRawTransaction(raw, { skipPreflight: false });
-  onSent?.(sig);
-  log(`${label}: sent <a href="${EXPL(sig)}" target="_blank">${short(sig)}</a>`);
+async function signAll(txs) {
+  if (S.burner) { txs.forEach((t) => t.sign([S.burner])); return txs; }
+  if (S.wallet.signAllTransactions) return S.wallet.signAllTransactions(txs);
+  const out = []; for (const t of txs) out.push(await S.wallet.signTransaction(t)); return out;
+}
+async function confirmTx(tx, blockhash, lastValidBlockHeight) {
+  const sig = await conn.sendRawTransaction(tx.serialize(), { skipPreflight: false });
   const res = await conn.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, "confirmed");
   if (res.value.err) throw new Error("Transaction failed: " + JSON.stringify(res.value.err));
+  return sig;
+}
+async function result(sig) {
   const t = await conn.getTransaction(sig, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
-  const logs = t?.meta?.logMessages || [];
-  const rej = logs.find((l) => l.includes("op rejected"));
+  const rej = (t?.meta?.logMessages || []).find((l) => l.includes("op rejected"));
   return { sig, cu: t?.meta?.computeUnitsConsumed, rejected: rej ? (ERR[+(rej.match(/Custom\((\d+)\)/) || [])[1]] || rej) : null };
+}
+/** Plain transaction (deposit, open vault). */
+async function sendTx(ixs, label) {
+  if (!S.walletPk) await connect();
+  const { tx, blockhash, lastValidBlockHeight } = await Q.buildTx(conn, S.walletPk, ixs, await Q.lookupTable(conn));
+  const [signed] = await signAll([tx]);
+  const sig = await confirmTx(signed, blockhash, lastValidBlockHeight);
+  log(`${esc(label)}: <a href="${EXPL(sig)}" target="_blank">${short(sig)}</a>`);
+  return result(sig);
+}
+/** Post Pyth-signed prices for idxs, then run the action: two transactions, one wallet prompt. */
+async function sendPriced(idxs, ixs, label, onSent) {
+  if (!S.walletPk) await connect();
+  if (!idxs.length) { onSent?.(); return sendTx(ixs, label); }
+  const p = await Q.pricedTxs(conn, S.walletPk, idxs, ixs);
+  const [post, action] = await signAll([p.post, p.action]);
+  await confirmTx(post, p.blockhash, p.lastValidBlockHeight);
+  const sig = await conn.sendRawTransaction(action.serialize(), { skipPreflight: false });
+  onSent?.(sig);
+  log(`${esc(label)}: Pyth prices posted, order sent <a href="${EXPL(sig)}" target="_blank">${short(sig)}</a>`);
+  const res = await conn.confirmTransaction({ signature: sig, blockhash: p.blockhash, lastValidBlockHeight: p.lastValidBlockHeight }, "confirmed");
+  if (res.value.err) throw new Error("Transaction failed: " + JSON.stringify(res.value.err));
+  return result(sig);
 }
 function parseErr(e) {
   const s = String(e?.message || e);
@@ -121,7 +163,7 @@ const cer = {
 $("cerX").onclick = () => $("ceremony").classList.remove("on");
 
 // ---------- signed ops ----------
-const pendingKey = () => "qday.pending." + S.kr.address.toBase58();
+const pendingKey = () => "qday.pending2." + S.kr.address.toBase58();
 function pending() { try { return JSON.parse(ls.get(pendingKey())); } catch { return null; } }
 
 async function runSigned(op, args, label) {
@@ -136,38 +178,41 @@ async function runSigned(op, args, label) {
   try {
     await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30)));
     const t0 = performance.now();
-    const s = Q.signedIx(S.kr, nonce, op, args);
+    const held = S.acct.positions;
+    const markets = op === 3 ? Q.neededMarkets(held, args.market) : held.length ? Q.neededMarkets(held) : [];
+    const s = Q.signedIx(S.kr, nonce, op, { ...args, markets });
     const ms = Math.round(performance.now() - t0);
     S.lastSig = { msg: Q.hex(s.msg), nonce, label, cost: s.cost };
     ls.set("qday.lastsig." + S.kr.address.toBase58(), JSON.stringify(S.lastSig));
     drawSig();
     cer.step("sign", "done", ms + " ms");
     ls.set(pendingKey(), JSON.stringify({ nonce, label, ix: Q.ixToJson(s.ix) }));
-    log(`Signed <b>${label}</b> with one-time key #${nonce} in ${ms} ms · ${s.cost.toLocaleString()} hash steps to verify`);
+    log(`Signed <b>${esc(label)}</b> with one-time key #${nonce} in ${ms} ms · ${s.cost.toLocaleString()} hash steps to verify`);
     await submitPending();
   } catch (e) {
     const m = parseErr(e);
     document.querySelectorAll(".cer-steps li.active").forEach((li) => (li.className = "fail"));
     cer.msg(m); cer.close(7000);
-    toast(m, true); log(`<span class="down">${m}</span>`);
+    toast(m, true); log(`<span class="down">${esc(m)}</span>`);
   } finally { S.busy = false; await refresh(); }
 }
 
 async function submitPending() {
   const p = pending(); if (!p) return;
   cer.step("send", "active");
-  const r = await sendTx([Q.computeIx(), Q.ixFromJson(p.ix)], p.label, () => { cer.step("send", "done"); cer.step("verify", "active"); });
+  const ix = Q.ixFromJson(p.ix);
+  const r = await sendPriced(Q.ixMarkets(ix), [Q.computeIx(), ix], p.label, () => { cer.step("send", "done"); cer.step("verify", "active"); });
   ls.set(pendingKey(), null);
   cer.step("verify", "done", r.cu ? (r.cu / 1000).toFixed(0) + "k CU" : "");
   cer.step("rotate", "done");
   if (r.rejected) {
     cer.msg(`Order rejected: ${r.rejected}. The key still rotated, so nothing is left half-used.`);
     toast(`Order rejected: ${r.rejected}. Key #${p.nonce} rotated safely.`, true);
-    log(`<span class="down">${p.label} rejected: ${r.rejected}</span>. Key #${p.nonce} burned, now on #${p.nonce + 1}.`);
+    log(`<span class="down">${esc(p.label)} rejected: ${esc(r.rejected)}</span>. Key #${p.nonce} burned, now on #${p.nonce + 1}.`);
     cer.close(8000);
   } else {
     cer.msg(`Filled. Key #${p.nonce} is spent; key #${p.nonce + 1} now guards your vault.`);
-    log(`<span class="up">${p.label} confirmed</span> · ${r.cu?.toLocaleString()} CU · next key #${p.nonce + 1} · <a href="${EXPL(r.sig)}" target="_blank">tx</a>`);
+    log(`<span class="up">${esc(p.label)} confirmed</span> · ${r.cu?.toLocaleString()} CU · next key #${p.nonce + 1} · <a href="${EXPL(r.sig)}" target="_blank">tx</a>`);
     cer.close();
   }
   flipKey();
@@ -175,42 +220,63 @@ async function submitPending() {
 function flipKey() { const b = $("keyNo"); b.classList.remove("flip"); void b.offsetWidth; b.classList.add("flip"); }
 
 // ---------- data ----------
+async function refreshPrices() {
+  const ids = MK.filter((m) => m.live !== false).map((m) => m.feed);
+  try {
+    const { quotes, denied } = await Q.fetchPrices(ids);
+    for (const [f, q] of quotes) S.quotes.set(f, q);
+    denied.forEach((f) => { const m = Q.BY_FEED.get(f); if (m) m.live = false; });
+    S.quotesLoaded = true; $("priceErr").textContent = "";
+    MK.forEach((m, i) => { const q = S.quotes.get(m.feed); if (q) S.prices[i] = Q.basePrice(m, q.quote); });
+    render(); tickChart();
+  } catch (e) { $("priceErr").textContent = "Price service unavailable: " + parseErr(e); }
+}
 async function refresh() {
-  const infos = await conn.getMultipleAccountsInfo([Q.POOL, ...Q.ORACLE_KEYS, S.kr.address]);
+  const infos = await conn.getMultipleAccountsInfo([Q.POOL, S.kr.address]);
   if (infos[0]?.data.length === Q.POOL_LEN) { S.pool = Q.decodePool(infos[0].data); S.poolLamports = infos[0].lamports; } else S.pool = null;
-  const N = Q.MARKETS.length;
-  for (let m = 0; m < N; m++) if (infos[1 + m]) { S.oracles[m] = Q.decodePyth(infos[1 + m].data); S.prices[m] = S.oracles[m].price; }
-  const ai = infos[1 + N];
+  const ai = infos[1];
   if (ai && ai.data.length === Q.ACCT_LEN) { S.acct = Q.decodeAcct(ai.data); S.acctLamports = ai.lamports; } else { S.acct = null; S.acctLamports = 0; }
   if (!S.rent) [S.rent, S.poolRent] = await Promise.all([conn.getMinimumBalanceForRentExemption(Q.ACCT_LEN), conn.getMinimumBalanceForRentExemption(Q.POOL_LEN)]);
   const p = pending();
   if (p && S.acct && S.acct.nonce > p.nonce) ls.set(pendingKey(), null);
-  render(); tickChart();
+  render();
+}
+async function refreshMarkets() {
+  for (let i = 0; i < MK.length; i += 100) {
+    const infos = await conn.getMultipleAccountsInfo(MK.slice(i, i + 100).map((m) => m.key));
+    infos.forEach((a, k) => { if (a?.data.length === Q.MKT_LEN) S.mkts[i + k] = Q.decodeMarket(a.data); });
+  }
+  render();
 }
 const collSol = () => Math.max(0, S.acctLamports - S.rent) / LAMPORTS_PER_SOL;
-const positions = () => S.acct?.positions || Q.MARKETS.map(() => ({ qty: 0, entry: 0 }));
+const positions = () => S.acct?.positions || [];
 const maintBps = () => S.pool?.maintBps || 250;
+const maxLevOf = (i) => Math.min(MK[i].lev, S.pool?.maxLev || 20);
 
 // ---------- render ----------
 function render() {
-  const mk = Q.MARKETS;
-  // markets strip
+  const m = MK[S.m], st = status(S.m);
+  // watchlist strip
   if (!$("markets").children.length) {
-    $("markets").innerHTML = mk.map((x, i) => `<button class="mkt" data-m="${i}"><b>${x.sym}-PERP</b><span class="p" id="mp${i}">—</span><small id="ma${i}"></small></button>`).join("");
+    $("markets").innerHTML = WATCH.map((s) => MK.find((x) => x.sym === s)).filter(Boolean).map((x) => `<button class="mkt" data-m="${x.i}"><b>${esc(x.sym)}</b><span class="p" id="mp${x.i}">—</span><small id="ma${x.i}"></small></button>`).join("")
+      + `<button class="mkt more" id="allMkts"><b>All ${MK.length} markets</b><kbd>/</kbd></button>`;
   }
-  mk.forEach((x, i) => {
-    const o = S.oracles[i];
-    $("markets").children[i].classList.toggle("on", i === S.m);
-    if (o) { tween($("mp" + i), o.price, (v) => fmtUsd(v, pxDec(o.price))); $("ma" + i).textContent = ago(o.publishTime); $("ma" + i).classList.toggle("stale", isStale(o)); }
+  [...$("markets").querySelectorAll("[data-m]")].forEach((b) => {
+    const i = +b.dataset.m, q = quoteOf(i), s = status(i);
+    b.classList.toggle("on", i === S.m);
+    if (q) tween($("mp" + i), q, (v) => fmtQuote(MK[i], v));
+    $("ma" + i).textContent = s === "closed" ? "closed" : "";
+    $("ma" + i).className = s === "closed" ? "stale" : "";
   });
-  const o = S.oracles[S.m], px = S.prices[S.m];
-  $("cSym").textContent = mk[S.m].sym;
-  if (px) tween($("cPx"), px, (v) => fmtUsd(v, pxDec(px)));
-  $("cOracle").innerHTML = o ? `<span>Pyth <a href="${EXPL(mk[S.m].oracle.toBase58(), "address")}" target="_blank">${short(mk[S.m].oracle.toBase58())}</a></span><span>conf ±${fmtPx(o.conf)}</span><span class="${isStale(o) ? "stale" : ""}">updated ${ago(o.publishTime)} ago${isStale(o) ? " · stale" : ""}</span>` : "";
+  const q = quoteOf(S.m), px = S.prices[S.m];
+  $("cSym").textContent = m.sym; $("cKind").textContent = `${m.klass} · ${m.name}`;
+  if (q) tween($("cPx"), q, (v) => fmtQuote(m, v)); else $("cPx").textContent = "—";
+  const qq = S.quotes.get(m.feed);
+  $("cOracle").innerHTML = `<span class="st ${st}">${STATUS[st]}</span><span>Pyth Pro feed #${m.feed}</span>${qq ? `<span>updated ${ago(qq.ts)} ago</span>` : ""}<span>max ${maxLevOf(S.m)}×</span><span><a href="${EXPL(m.key.toBase58(), "address")}" target="_blank">market ${short(m.key.toBase58())}</a></span>`;
 
   // account
   const pos = positions(), coll = collSol();
-  const h = Q.health(coll, pos, S.prices);
+  const h = Q.health(coll, pos, S.prices, S.pool?.maxLev);
   tween($("aEq"), h.equity, (v) => fmtUsd(v));
   $("aUpnl").innerHTML = h.notional ? signedUsd(h.upnl) : "";
   $("aColl").textContent = S.acct ? `${coll.toFixed(4)} SOL` : "no vault yet";
@@ -218,10 +284,7 @@ function render() {
   $("aRpnl").innerHTML = S.acct ? signedUsd(S.acct.realizedUsd) : "—";
   $("aKey").textContent = S.acct ? `#${S.acct.nonce}` : "#0 · unused";
   $("keyNo").textContent = "#" + (S.acct?.nonce ?? 0);
-  // health meter: 0..20% margin ratio mapped to bar
-  const maint = maintBps() / 1e4;
-  const ratio = h.notional ? h.equity / h.notional : null;
-  const scale = 0.2;
+  const maint = maintBps() / 1e4, ratio = h.notional ? h.equity / h.notional : null, scale = 0.2;
   $("hMaint").style.left = (maint / scale) * 100 + "%";
   if (ratio == null) { $("hFill").style.width = "100%"; $("hFill").style.background = "var(--hair2)"; $("health").textContent = "no positions"; }
   else {
@@ -231,67 +294,71 @@ function render() {
     $("health").textContent = `margin ${(ratio * 100).toFixed(2)}% · ${(1 / Math.max(ratio, 1e-9)).toFixed(1)}×`;
   }
 
-  // ticket
+  // ticket: size in USD; quantity in the market's base asset (yen for USD/JPY)
+  const L = maxLevOf(S.m);
+  if (+$("lev").max !== L) { $("lev").max = L; $("levscale").innerHTML = [0, 0.25, 0.5, 0.75, 1].map((k) => `<span>${+(L * k).toFixed(1)}×</span>`).join(""); }
   const size = +$("size").value || 0;
-  const qty = px ? size / px : 0;
+  const dir = S.side * (m.invert ? -1 : 1);
+  const qty = px ? (size / px) * dir : 0;
   const newPos = pos.map((p) => ({ ...p }));
   if (qty) {
-    const d = qty * S.side, p = newPos[S.m], n = p.qty + d;
-    p.entry = (p.qty === 0 || Math.sign(p.qty) === Math.sign(d)) ? (Math.abs(p.qty) * p.entry + Math.abs(d) * px) / Math.abs(n) : (Math.abs(d) > Math.abs(p.qty) ? px : p.entry);
+    let p = newPos.find((x) => x.m === S.m);
+    if (!p) { p = { m: S.m, qty: 0, entry: 0 }; newPos.push(p); }
+    const n = p.qty + qty;
+    p.entry = (p.qty === 0 || Math.sign(p.qty) === Math.sign(qty)) ? (Math.abs(p.qty) * p.entry + Math.abs(qty) * px) / Math.abs(n) : (Math.abs(qty) > Math.abs(p.qty) ? px : p.entry);
     p.qty = n;
   }
   const fee = size * (S.pool?.feeBps || 10) / 1e4;
   const coll2 = coll - fee / (S.prices[0] || 1);
-  const h2 = Q.health(coll2, newPos, S.prices);
-  $("tQty").textContent = qty ? `${fmtQty(qty)} ${mk[S.m].sym}` : "—";
-  $("tPx").textContent = px ? fmtPx(px) : "—";
-  $("tLimit").textContent = px ? fmtPx(px * (1 + 0.01 * S.side)) : "—";
+  const h2 = Q.health(coll2, newPos, S.prices, S.pool?.maxLev);
+  $("tQty").textContent = qty ? `${fmtQty(qty)} ${baseUnit(m)}` : "—";
+  $("tPx").textContent = q ? fmtQuote(m, q) : "—";
+  $("tLimit").textContent = px ? fmtQuote(m, Q.showPrice(m, px * (1 + 0.01 * dir))) : "—";
   $("tFee").textContent = size ? fmtUsd(fee, 4) : "—";
   const lev = h2.equity > 0 ? h2.notional / h2.equity : Infinity;
-  $("tLev").innerHTML = size ? `<span class="${lev > (S.pool?.maxLev || 20) ? "down" : ""}">${isFinite(lev) ? lev.toFixed(2) + "×" : "∞"}</span>` : "—";
-  const lp = size ? Q.liqPrice(coll2, newPos, S.prices, S.m, maintBps()) : null;
-  $("tLiq").textContent = lp ? fmtPx(lp) : "—";
+  $("tLev").innerHTML = size ? `<span class="${h2.equity < h2.im ? "down" : ""}">${isFinite(lev) ? lev.toFixed(2) + "×" : "∞"}</span>` : "—";
+  const lp = size && px ? Q.liqPrice(coll2, newPos, S.prices, S.m, maintBps()) : null;
+  $("tLiq").textContent = lp ? fmtQuote(m, Q.showPrice(m, lp)) : "—";
   if (document.activeElement !== $("lev")) {
-    const l = h.equity > 0 ? Math.min(20, size / h.equity) : 0;
-    $("lev").value = l; $("lev").style.setProperty("--p", (l / 20) * 100 + "%");
+    const l = h.equity > 0 ? Math.min(L, size / h.equity) : 0;
+    $("lev").value = l; $("lev").style.setProperty("--p", (l / L) * 100 + "%");
   }
   $("side").classList.toggle("short", S.side < 0);
   document.querySelectorAll("#side button").forEach((b) => b.classList.toggle("on", +b.dataset.side === S.side));
   const sb = $("submit");
-  const stale = isStale(o);
-  sb.disabled = S.busy || (S.acct && (!size || stale));
+  const full = pos.length >= Q.SLOTS && !pos.some((p) => p.m === S.m);
+  sb.disabled = S.busy || (S.acct && (!size || st !== "live" || full));
   sb.className = "go " + (S.busy ? "busy " : "") + (!S.acct ? "idle" : S.side > 0 ? "" : "short");
-  $("submitTxt").textContent = S.busy ? "Signing & settling…" : !S.acct ? "Open a vault to start" : stale ? `${mk[S.m].sym} oracle is stale · waiting for a Pyth update` : `${S.side > 0 ? "Long" : "Short"} ${mk[S.m].sym} · sign with key #${S.acct.nonce}`;
+  $("submitTxt").textContent = S.busy ? "Signing & settling…" : !S.acct ? "Open a vault to start"
+    : st === "nofeed" ? `${m.sym}: waiting for Pyth feed access` : st === "closed" ? `${m.sym} market is closed` : st === "loading" ? "Loading prices…"
+    : full ? "8 positions max: close one first" : `${S.side > 0 ? "Long" : "Short"} ${m.sym} · sign with key #${S.acct.nonce}`;
 
   // positions
-  let n = 0;
-  const rows = pos.map((p, i) => {
-    if (!p.qty) return "";
-    n++;
-    const mark = S.prices[i], pnl = p.qty * (mark - p.entry);
-    const lq = Q.liqPrice(coll, pos, S.prices, i, maintBps());
-    return `<tr><td>${mk[i].sym}-PERP</td><td><span class="tag ${p.qty > 0 ? "l" : "s"}">${p.qty > 0 ? "LONG" : "SHORT"}</span></td><td>${fmtQty(p.qty)} <span class="dim">${fmtUsd(Math.abs(p.qty) * mark, 0)}</span></td><td>${fmtPx(p.entry)}</td><td>${fmtPx(mark)}</td><td>${signedUsd(pnl)}</td><td>${lq ? fmtPx(lq) : "—"}</td><td><button class="btn sm" data-close="${i}" ${S.busy ? "disabled" : ""}>Close</button></td></tr>`;
+  const rows = pos.map((p) => {
+    const mm = MK[p.m], mark = S.prices[p.m], pnl = mark ? p.qty * (mark - p.entry) : 0;
+    const lq = mark ? Q.liqPrice(coll, pos, S.prices, p.m, maintBps()) : null;
+    const vs = viewSide(mm, p.qty);
+    return `<tr><td>${esc(mm.sym)}</td><td><span class="tag ${vs > 0 ? "l" : "s"}">${vs > 0 ? "LONG" : "SHORT"}</span></td><td>${fmtUsd(Math.abs(p.qty) * (mark || p.entry), 0)} <span class="dim">${fmtQty(p.qty)} ${esc(baseUnit(mm))}</span></td><td>${fmtQuote(mm, Q.showPrice(mm, p.entry))}</td><td>${mark ? fmtQuote(mm, Q.showPrice(mm, mark)) : "—"}</td><td>${mark ? signedUsd(pnl) : "—"}</td><td>${lq ? fmtQuote(mm, Q.showPrice(mm, lq)) : "—"}</td><td><button class="btn sm" data-close="${p.m}" ${S.busy || status(p.m) !== "live" ? "disabled" : ""}>Close</button></td></tr>`;
   }).join("");
-  const tb = $("posTbl").querySelector("tbody");
-  if (tb.dataset.sig !== rows.replace(/<span class="(up|down)">[^<]*<\/span>|\$[\d,.]+/g, "")) { tb.innerHTML = rows; tb.dataset.sig = rows.replace(/<span class="(up|down)">[^<]*<\/span>|\$[\d,.]+/g, ""); }
-  else tb.innerHTML = rows; // values changed only
+  $("posTbl").querySelector("tbody").innerHTML = rows;
   $("posTbl").classList.toggle("hidden", !rows);
   $("posEmpty").classList.toggle("hidden", !!rows);
-  $("posCount").textContent = n;
+  $("posCount").textContent = pos.length;
 
   // pool
   if (S.pool) {
     const poolSol = (S.poolLamports - S.poolRent) / LAMPORTS_PER_SOL;
-    const oi = mk.map((x, i) => (!S.pool.long[i] && !S.pool.short[i]) ? "" : `<dt>${x.sym} OI long / short</dt><dd class="mono">${fmtUsd((S.pool.long[i] / 1e6) * S.prices[i], 0)} / ${fmtUsd((S.pool.short[i] / 1e6) * S.prices[i], 0)}</dd>`).join("");
-    $("poolKv").innerHTML = `<dt>Liquidity</dt><dd class="mono">${poolSol.toFixed(3)} SOL · ${fmtUsd(poolSol * S.prices[0], 0)}</dd><dt>Markets</dt><dd class="mono">${mk.length} perps · ${S.pool.maxLev}× max</dd>${oi}
+    const oi = S.mkts.map((x, i) => x && (x.long || x.short) ? `<dt>${esc(MK[i].sym)} OI long / short</dt><dd class="mono">${fmtUsd(x.long * (S.prices[i] || x.price), 0)} / ${fmtUsd(x.short * (S.prices[i] || x.price), 0)}</dd>` : "").join("");
+    const listed = S.mkts.filter(Boolean).length, live = MK.filter((_, i) => status(i) === "live").length;
+    $("poolKv").innerHTML = `<dt>Liquidity</dt><dd class="mono">${poolSol.toFixed(3)} SOL · ${fmtUsd(poolSol * (S.prices[0] || 0), 0)}</dd><dt>Markets</dt><dd class="mono">${listed || MK.length} listed · ${live} trading now</dd>${oi}
       <dt>Volume · trades</dt><dd class="mono">${fmtUsd(S.pool.volumeUsd, 0)} · ${S.pool.trades}</dd>
       <dt>Fees earned</dt><dd class="mono">${fmtSol(S.pool.feesLamports)}</dd>`;
-  } else $("poolKv").innerHTML = `<dt>Pool</dt><dd class="mono">not initialised</dd>`;
+  } else $("poolKv").innerHTML = `<dt>Pool</dt><dd class="mono">loading…</dd>`;
 
   // pending banner
   const pb = $("pendingBanner"), pd = pending();
   if (pd && S.acct && pd.nonce === S.acct.nonce && !S.busy) {
-    pb.innerHTML = `<span>Key #${pd.nonce} signed <b>${pd.label}</b>, but it hasn't settled. For safety, that key can only send that exact order.</span><button class="btn sm" id="resend">Resend signed order</button>`;
+    pb.innerHTML = `<span>Key #${pd.nonce} signed <b>${esc(pd.label)}</b>, but it hasn't settled. For safety, that key can only send that exact order.</span><button class="btn sm" id="resend">Resend signed order</button>`;
     pb.classList.remove("hidden");
     $("resend").onclick = async () => { S.busy = true; render(); cer.open(pd.label, pd.nonce); cer.step("sign", "done", "saved"); try { await submitPending(); } catch (e) { cer.msg(parseErr(e)); cer.close(7000); toast(parseErr(e), true); } S.busy = false; refresh(); };
   } else pb.classList.add("hidden");
@@ -303,7 +370,33 @@ function render() {
   $("vRoot").textContent = S.acct ? Q.hex(S.acct.root) : Q.hex(S.kr.root0);
   $("depositBtn").textContent = S.acct ? "Deposit" : "Open vault";
   $("withdrawBtn").disabled = !S.acct || S.busy;
+  if ($("picker").open) renderPicker();
 }
+
+// ---------- market picker ----------
+function renderPicker() {
+  const { q, cls } = S.pick, t = q.trim().toLowerCase();
+  const list = MK.filter((m) => (cls < 0 || m.cls === cls) && (!t || m.sym.toLowerCase().includes(t) || m.name.toLowerCase().includes(t)));
+  const order = { live: 0, closed: 1, loading: 2, nofeed: 3 };
+  list.sort((a, b) => order[status(a.i)] - order[status(b.i)] || a.i - b.i);
+  $("pkTabs").innerHTML = [-1, ...Q.CLASSES.keys()].map((c) => `<button data-c="${c}" class="${c === cls ? "on" : ""}">${c < 0 ? "All" : Q.CLASSES[c]} <span class="mono">${c < 0 ? MK.length : MK.filter((m) => m.cls === c).length}</span></button>`).join("");
+  $("pkRows").innerHTML = list.map((m) => {
+    const s = status(m.i), qv = quoteOf(m.i), oi = S.mkts[m.i];
+    return `<tr data-m="${m.i}" class="${s}${m.i === S.m ? " cur" : ""}"><td><b>${esc(m.sym)}</b><span class="nm">${esc(m.name)}</span></td><td class="mono r">${qv ? fmtQuote(m, qv) : "—"}</td><td class="mono r dim">${maxLevOf(m.i)}×</td><td class="mono r dim">${oi && (oi.long || oi.short) ? fmtUsd((oi.long + oi.short) * (S.prices[m.i] || oi.price), 0) : "—"}</td><td class="r"><span class="st ${s}">${STATUS[s]}</span></td></tr>`;
+  }).join("") || `<tr><td colspan="5" class="dim">No market matches “${esc(q)}”.</td></tr>`;
+  const live = MK.filter((m) => status(m.i) === "live").length, nofeed = MK.filter((m) => status(m.i) === "nofeed").length;
+  $("pkFoot").textContent = `${live} trading now · ${MK.length - live - nofeed} closed for the session · ${nofeed} listed, awaiting Pyth feed access`;
+}
+function openPicker() { $("picker").showModal(); S.pick.q = ""; $("pkSearch").value = ""; renderPicker(); setTimeout(() => $("pkSearch").focus(), 30); }
+function selectMarket(i) { S.m = i; $("size").value = ""; history.replaceState(null, "", `?m=${encodeURIComponent(MK[i].sym)}${location.hash}`); render(); loadChart(); }
+$("cPick").onclick = openPicker;
+$("pkSearch").oninput = (e) => { S.pick.q = e.target.value; renderPicker(); };
+$("pkSearch").onkeydown = (e) => { if (e.key === "Enter") { const r = $("pkRows").querySelector("tr[data-m]"); if (r) { selectMarket(+r.dataset.m); $("picker").close(); } } };
+$("pkTabs").onclick = (e) => { const b = e.target.closest("[data-c]"); if (!b) return; S.pick.cls = +b.dataset.c; renderPicker(); };
+$("pkRows").onclick = (e) => { const r = e.target.closest("tr[data-m]"); if (!r) return; selectMarket(+r.dataset.m); $("picker").close(); };
+$("pkX").onclick = () => $("picker").close();
+$("picker").onclick = (e) => { if (e.target === $("picker")) $("picker").close(); };
+addEventListener("keydown", (e) => { if ((e.key === "k" && (e.metaKey || e.ctrlKey)) || (e.key === "/" && !/INPUT|TEXTAREA/.test(document.activeElement.tagName) && !$("dlg").open)) { e.preventDefault(); openPicker(); } });
 
 // ---------- signature threads ----------
 function threads(el, n = 30) {
@@ -324,36 +417,61 @@ function drawSig() {
   $("sigMeta").textContent = `Key #${S.lastSig.nonce} · ${S.lastSig.label} · digest ${S.lastSig.msg.slice(0, 24)}… · the program climbs ${(S.lastSig.cost ?? 0).toLocaleString()} keccak steps to reach your public key.`;
 }
 
-// ---------- chart ----------
-let chart, series, lastBar = null, chartM = -1;
+// ---------- chart: exchange candles for crypto, live Pyth ticks for everything else ----------
+let chart, series, lastBar = null, chartM = -1, chartKind = "";
+const ticks = new Map(); // market → [{time, value}]
+async function candles(m) {
+  if (m.cls !== 0) return null;
+  const tries = [
+    async () => (await (await fetch(`https://api.exchange.coinbase.com/products/${m.cb}-USD/candles?granularity=900`)).json()).map((k) => ({ time: k[0], low: k[1], high: k[2], open: k[3], close: k[4] })),
+    async () => (await (await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${m.cb}USDT&interval=15m&limit=300`)).json()).map((k) => ({ time: k[0] / 1000, open: +k[1], high: +k[2], low: +k[3], close: +k[4] })),
+  ];
+  for (const t of tries) { try { const b = await t(); if (Array.isArray(b) && b.length > 10) return b.sort((a, c) => a.time - c.time); } catch {} }
+  return null;
+}
+function makeSeries(kind) {
+  if (series) chart.removeSeries(series);
+  chartKind = kind;
+  series = kind === "candle"
+    ? chart.addCandlestickSeries({ upColor: "#79f2c0", downColor: "#ff5a63", borderVisible: false, wickUpColor: "rgba(121,242,192,.6)", wickDownColor: "rgba(255,90,99,.6)", priceLineColor: "#ff6a2b" })
+    : chart.addAreaSeries({ lineColor: "#e9f2f6", lineWidth: 1.5, topColor: "rgba(167,199,214,.18)", bottomColor: "rgba(167,199,214,0)", priceLineColor: "#ff6a2b" });
+}
 async function loadChart() {
   if (!window.LightweightCharts) return;
   if (!chart) {
     chart = LightweightCharts.createChart($("chart"), {
       layout: { background: { color: "transparent" }, textColor: "#63768a", fontFamily: "Geist Mono", fontSize: 11 },
       grid: { vertLines: { color: "rgba(196,226,240,.04)" }, horzLines: { color: "rgba(196,226,240,.04)" } },
-      rightPriceScale: { borderColor: "rgba(196,226,240,.09)" }, timeScale: { borderColor: "rgba(196,226,240,.09)", timeVisible: true },
+      rightPriceScale: { borderColor: "rgba(196,226,240,.09)" }, timeScale: { borderColor: "rgba(196,226,240,.09)", timeVisible: true, secondsVisible: false },
       crosshair: { mode: 0, vertLine: { color: "rgba(233,242,246,.25)", labelBackgroundColor: "#111924" }, horzLine: { color: "rgba(233,242,246,.25)", labelBackgroundColor: "#111924" } },
       autoSize: true,
     });
-    series = chart.addCandlestickSeries({ upColor: "#79f2c0", downColor: "#ff5a63", borderVisible: false, wickUpColor: "rgba(121,242,192,.6)", wickDownColor: "rgba(255,90,99,.6)", priceLineColor: "#ff6a2b" });
   }
-  chartM = S.m; lastBar = null;
-  const sym = Q.MARKETS[S.m].sym;
-  try {
-    const c = await (await fetch(`https://api.exchange.coinbase.com/products/${sym}-USD/candles?granularity=900`)).json();
-    const bars = c.map((k) => ({ time: k[0], low: k[1], high: k[2], open: k[3], close: k[4] })).sort((a, b) => a.time - b.time);
-    if (chartM !== S.m) return;
-    series.setData(bars); lastBar = bars.at(-1) || null; chart.timeScale().fitContent();
-  } catch { series.setData([]); }
+  const m = MK[S.m], want = S.m; chartM = S.m; lastBar = null;
+  chart.applyOptions({ localization: { priceFormatter: (v) => (m.cls === 1 ? v.toFixed(fxDec(v)) : v.toFixed(pxDec(v))) } });
+  const bars = await candles(m);
+  if (want !== S.m) return;
+  if (bars) { makeSeries("candle"); series.setData(bars); lastBar = bars.at(-1); $("chartNote").textContent = ""; }
+  else {
+    makeSeries("line"); series.setData(ticks.get(S.m) || []);
+    const st = status(S.m);
+    $("chartNote").textContent = st === "nofeed" ? "No Pyth feed access for this market yet" : st === "closed" ? "Market closed: no live prices" : "Live Pyth ticks since this page opened";
+  }
+  chart.timeScale().fitContent();
   tickChart();
 }
 function tickChart() {
+  const now = Math.floor(Date.now() / 1000);
+  MK.forEach((m, i) => {
+    const q = quoteOf(i); if (!q || status(i) !== "live") return;
+    const a = ticks.get(i) || []; if (!a.length || a.at(-1).time < now) a.push({ time: now, value: q }); if (a.length > 3000) a.shift(); ticks.set(i, a);
+  });
   if (!series || chartM !== S.m) return;
-  const px = S.prices[S.m]; if (!px) return;
-  const t = Math.floor(Date.now() / 1000 / 900) * 900;
-  if (lastBar && lastBar.time === t) lastBar = { ...lastBar, high: Math.max(lastBar.high, px), low: Math.min(lastBar.low, px), close: px };
-  else if (!lastBar || t > lastBar.time) lastBar = { time: t, open: lastBar?.close ?? px, high: px, low: px, close: px };
+  const q = quoteOf(S.m); if (!q || status(S.m) !== "live") return;
+  if (chartKind === "line") { series.update({ time: now, value: q }); return; }
+  const t = Math.floor(now / 900) * 900;
+  if (lastBar && lastBar.time === t) lastBar = { ...lastBar, high: Math.max(lastBar.high, q), low: Math.min(lastBar.low, q), close: q };
+  else if (!lastBar || t > lastBar.time) lastBar = { time: t, open: lastBar?.close ?? q, high: q, low: q, close: q };
   else return;
   series.update(lastBar);
 }
@@ -365,16 +483,19 @@ async function scan() {
   const maint = maintBps() / 1e4;
   const rows = accs.map(({ pubkey, account }) => {
     const a = Q.decodeAcct(account.data); const c = Math.max(0, account.lamports - S.rent) / 1e9;
-    const h = Q.health(c, a.positions, S.prices);
-    return { pubkey, a, c, h, ratio: h.notional ? h.equity / h.notional : Infinity };
+    const priced = a.positions.every((p) => S.prices[p.m]);
+    const h = Q.health(c, a.positions, S.prices, S.pool?.maxLev);
+    return { pubkey, a, c, h, ratio: h.notional && priced ? h.equity / h.notional : Infinity };
   }).sort((x, y) => x.ratio - y.ratio);
   $("riskTbl").querySelector("tbody").innerHTML = rows.map((r, i) => {
-    const liq = r.h.notional && r.ratio < maint;
+    const liq = r.h.notional && r.ratio < maint && r.a.positions.every((p) => status(p.m) === "live");
     const mine = r.pubkey.equals(S.kr.address);
     const w = isFinite(r.ratio) ? Math.max(3, Math.min(100, (r.ratio / 0.2) * 100)) : 100;
     const col = !isFinite(r.ratio) ? "var(--hair2)" : r.ratio / maint > 3 ? "var(--long)" : r.ratio / maint > 1 ? "#ffd27a" : "var(--short)";
-    return `<tr style="animation-delay:${i * 0.03}s"><td><a href="${EXPL(r.pubkey.toBase58(), "address")}" target="_blank">${short(r.pubkey.toBase58())}</a>${mine ? ' <span class="tag l">you</span>' : ""}</td><td>#${r.a.nonce}</td><td>${r.c.toFixed(4)} SOL</td><td>${fmtUsd(r.h.notional, 0)}</td><td>${fmtUsd(r.h.equity)}</td><td><span class="rbar"><i style="width:${w}%;background:${col}"></i></span>${isFinite(r.ratio) ? (r.ratio * 100).toFixed(2) + "%" : "—"}</td><td>${liq ? `<button class="btn sm ember" data-liq="${r.pubkey.toBase58()}">Liquidate</button>` : ""}</td></tr>`;
+    const held = r.a.positions.map((p) => MK[p.m].sym).join(" · ");
+    return `<tr style="animation-delay:${i * 0.03}s"><td><a href="${EXPL(r.pubkey.toBase58(), "address")}" target="_blank">${short(r.pubkey.toBase58())}</a>${mine ? ' <span class="tag l">you</span>' : ""}${held ? `<span class="nm">${esc(held)}</span>` : ""}</td><td>#${r.a.nonce}</td><td>${r.c.toFixed(4)} SOL</td><td>${fmtUsd(r.h.notional, 0)}</td><td>${fmtUsd(r.h.equity)}</td><td><span class="rbar"><i style="width:${w}%;background:${col}"></i></span>${isFinite(r.ratio) ? (r.ratio * 100).toFixed(2) + "%" : "—"}</td><td>${liq ? `<button class="btn sm ember" data-liq="${r.pubkey.toBase58()}">Liquidate</button>` : ""}</td></tr>`;
   }).join("") || `<tr><td colspan="7" class="dim">No accounts yet.</td></tr>`;
+  S.scan = new Map(rows.map((r) => [r.pubkey.toBase58(), r.a]));
 }
 
 // ---------- events ----------
@@ -388,12 +509,12 @@ function setView(v) {
 }
 $("views").onclick = (e) => { const v = e.target.closest("[data-view]")?.dataset.view; if (v) setView(v); };
 $("keyChip").onclick = () => setView("vault");
-$("markets").onclick = (e) => { const b = e.target.closest("[data-m]"); if (!b) return; S.m = +b.dataset.m; render(); loadChart(); };
+$("markets").onclick = (e) => { if (e.target.closest("#allMkts")) return openPicker(); const b = e.target.closest("[data-m]"); if (b) selectMarket(+b.dataset.m); };
 $("side").onclick = (e) => { const b = e.target.closest("[data-side]"); if (!b) return; S.side = +b.dataset.side; render(); };
 $("size").oninput = render;
 $("lev").oninput = (e) => {
-  const l = +e.target.value; e.target.style.setProperty("--p", (l / 20) * 100 + "%");
-  const h = Q.health(collSol(), positions(), S.prices);
+  const l = +e.target.value; e.target.style.setProperty("--p", (l / maxLevOf(S.m)) * 100 + "%");
+  const h = Q.health(collSol(), positions(), S.prices, S.pool?.maxLev);
   $("size").value = Math.max(0, Math.floor(h.equity * l)); render();
 };
 $("lev").onchange = () => $("lev").blur();
@@ -405,18 +526,18 @@ $("btabs").onclick = (e) => {
 $("connect").onclick = () => connect().catch((e) => toast(parseErr(e), true));
 $("submit").onclick = () => {
   if (!S.acct) return $("depositBtn").click();
-  const px = S.prices[S.m], size = +$("size").value;
+  const m = MK[S.m], px = S.prices[S.m], size = +$("size").value;
   if (!px || !size) return;
-  const qty = (size / px) * S.side;
-  runSigned(3, { market: S.m, qty, limitPx: px * (1 + 0.01 * S.side) }, `${S.side > 0 ? "Long" : "Short"} ${fmtQty(qty)} ${Q.MARKETS[S.m].sym}`);
+  const qty = (size / px) * S.side * (m.invert ? -1 : 1);
+  runSigned(3, { market: S.m, qty, limitPx: px * (1 + 0.01 * Math.sign(qty)) }, `${S.side > 0 ? "Long" : "Short"} ${fmtUsd(size, 0)} ${m.sym}`);
 };
 $("posTbl").onclick = (e) => {
   const i = e.target.dataset?.close; if (i == null) return;
-  const p = positions()[+i], px = S.prices[+i];
-  runSigned(3, { market: +i, qty: -p.qty, limitPx: px * (1 + 0.01 * Math.sign(-p.qty)) }, `Close ${Q.MARKETS[+i].sym}`);
+  const p = positions().find((x) => x.m === +i), px = S.prices[+i];
+  runSigned(3, { market: +i, qty: -p.qty, limitPx: px * (1 + 0.01 * Math.sign(-p.qty)) }, `Close ${MK[+i].sym}`);
 };
 $("depositBtn").onclick = async () => {
-  const v = await ask(S.acct ? "Deposit SOL" : "Open your vault", S.acct ? "Send SOL collateral from your gas wallet into your vault." : "Creates your margin account at PDA(\"acct2\", root₀) and deposits collateral. Your wallet pays, but never controls the account.", "0.5", "SOL");
+  const v = await ask(S.acct ? "Deposit SOL" : "Open your vault", S.acct ? "Send SOL collateral from your gas wallet into your vault." : "Creates your margin account at PDA(\"acct3\", root₀) and deposits collateral. Your wallet pays, but never controls the account.", "0.5", "SOL");
   const amt = Math.round(+v * LAMPORTS_PER_SOL); if (!amt || amt < 0) return;
   S.busy = true; render();
   try {
@@ -436,7 +557,7 @@ $("withdrawBtn").onclick = async () => {
 };
 $("revealSeed").onclick = () => { const b = $("seedBox"); b.textContent = Q.hex(S.seed); b.classList.toggle("hidden"); };
 $("exportSeed").onclick = () => {
-  const blob = new Blob([JSON.stringify({ qday: 1, seed: Q.hex(S.seed), account: S.kr.address.toBase58(), program: CONFIG.programId, cluster: CONFIG.cluster }, null, 2)], { type: "application/json" });
+  const blob = new Blob([JSON.stringify({ qday: 2, seed: Q.hex(S.seed), account: S.kr.address.toBase58(), program: CONFIG.programId, cluster: CONFIG.cluster }, null, 2)], { type: "application/json" });
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `qday-vault-${short(S.kr.address.toBase58())}.json`; a.click();
 };
 $("importSeed").onclick = async () => {
@@ -454,18 +575,28 @@ $("newSeed").onclick = async () => {
 $("scan").onclick = scan;
 $("riskTbl").onclick = async (e) => {
   const k = e.target.dataset?.liq; if (!k) return;
-  try { if (!S.walletPk) await connect(); await sendTx([Q.ixLiquidate(S.walletPk, new PublicKey(k))], "Liquidate"); toast("Liquidated. The bonus went to your gas wallet."); }
-  catch (err) { toast(parseErr(err), true); }
+  try {
+    if (!S.walletPk) await connect();
+    const a = S.scan.get(k), idxs = Q.neededMarkets(a.positions);
+    await sendPriced(idxs, [Q.computeIx(400_000), Q.ixLiquidate(S.walletPk, new PublicKey(k), idxs)], "Liquidate");
+    toast("Liquidated. The bonus went to your gas wallet.");
+  } catch (err) { toast(parseErr(err), true); }
   scan(); refresh();
 };
 
 // ---------- boot ----------
 initSeed();
+const qm = MK.findIndex((m) => m.sym === new URLSearchParams(location.search).get("m"));
+if (qm >= 0) S.m = qm;
 render();
 setView(["vault", "risk"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "trade");
 addEventListener("resize", () => setView(document.querySelector("#views button.on").dataset.view));
 document.fonts?.ready.then(() => setView(document.querySelector("#views button.on").dataset.view));
-refresh().then(loadChart).catch((e) => toast("RPC error: " + parseErr(e), true));
+refreshPrices().then(loadChart);
+refresh().catch((e) => toast("RPC error: " + parseErr(e), true));
+refreshMarkets().catch(() => {});
+setInterval(refreshPrices, 2500);
 setInterval(() => refresh().catch(() => {}), 6000);
+setInterval(() => refreshMarkets().catch(() => {}), 20000);
 const p0 = provider();
 if (p0?.isConnected && p0.publicKey) connect().catch(() => {});
