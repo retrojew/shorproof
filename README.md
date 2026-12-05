@@ -3,7 +3,7 @@
 **Perpetual futures where your margin account is owned by a hash-based Winternitz key, not ed25519.**
 The program verifies every order's one-time signature itself, using the `sol_keccak256` syscall. A quantum computer that breaks ed25519 still can't move your collateral or positions, because ed25519 only pays gas.
 
-Live: https://qday-perps.vercel.app (devnet) · Program: `BtR8pVsozjXtoWL7h9WxCTDWKAtWUViK89jhrdksu6Hi`
+Live: https://qday-perps.vercel.app (devnet) · Program: [`BtR8pVsozjXtoWL7h9WxCTDWKAtWUViK89jhrdksu6Hi`](https://explorer.solana.com/address/BtR8pVsozjXtoWL7h9WxCTDWKAtWUViK89jhrdksu6Hi?cluster=devnet)
 
 ## Why
 
@@ -75,6 +75,7 @@ npx http-server web     # or deploy web/ to Vercel
 
 ## Honest limits
 
+- Only the oracles for markets you hold (plus SOL, which prices collateral) are read, so a stale feed elsewhere never blocks you.
 - Devnet, not audited. Oracle staleness is set to 24 h because devnet Pyth feeds update rarely; mainnet would use about 30 s.
 - 24-byte chains give about 192-bit classical and about 96-bit quantum preimage security. That's a deliberate trade-off to fit Solana's transaction size limit.
 - The pool admin, the oracle and the validators are still ed25519. QDAY protects *user custody*, not the whole chain.

@@ -255,9 +255,14 @@ fn move_lamports(from: &AccountInfo, to: &AccountInfo, amt: u64) -> ProgramResul
     Ok(())
 }
 
-fn prices(pool: &Pool, oracles: &[AccountInfo], now: i64) -> Result<[i128; MARKETS], ProgramError> {
+/// Reads only the oracles that matter: SOL (collateral), `extra`, and markets with a position.
+/// A stale feed for a market you don't hold can't block you.
+fn prices(pool: &Pool, oracles: &[AccountInfo], now: i64, pos: &[(i128, i128); MARKETS], extra: usize) -> Result<[i128; MARKETS], ProgramError> {
     let mut px = [0i128; MARKETS];
     for m in 0..MARKETS {
+        if m != 0 && m != extra && pos[m].0 == 0 {
+            continue;
+        }
         px[m] = read_oracle(&oracles[m], &pool.feeds[m], pool.stale, now)? as i128;
     }
     Ok(px)
@@ -433,7 +438,8 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], p: &[u8]) -> ProgramResu
         return Err(E::BadData.into());
     }
     let now = Clock::get()?.unix_timestamp;
-    let px = prices(&pool, &accounts[2..5], now)?;
+    let pos0 = positions(&acct.try_borrow_data()?);
+    let px = prices(&pool, &accounts[2..5], now, &pos0, m)?;
     let x = px[m];
     if limit > 0 && ((delta > 0 && x > limit) || (delta < 0 && x < limit)) {
         return Err(E::Slippage.into());
@@ -529,7 +535,7 @@ fn withdraw(program_id: &Pubkey, accounts: &[AccountInfo], p: &[u8]) -> ProgramR
     let pos = positions(&acct.try_borrow_data()?);
     if pos.iter().any(|q| q.0 != 0) {
         let now = Clock::get()?.unix_timestamp;
-        let px = prices(&pool, &accounts[2..5], now)?;
+        let px = prices(&pool, &accounts[2..5], now, &pos, 0)?;
         let (eq, nt) = health(coll - amt, &pos, &px);
         if eq * pool.max_lev < nt {
             return Err(E::Margin.into());
@@ -554,8 +560,8 @@ fn liquidate(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
         return Err(E::BadAccount.into());
     }
     let now = Clock::get()?.unix_timestamp;
-    let px = prices(&pool, &accounts[3..6], now)?;
     let pos = positions(&acct.try_borrow_data()?);
+    let px = prices(&pool, &accounts[3..6], now, &pos, 0)?;
     let coll = free_lamports(acct, ACCT_LEN)?;
     let (eq, nt) = health(coll, &pos, &px);
     if nt == 0 || eq * 10_000 >= nt * pool.maint_bps {
