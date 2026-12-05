@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>QDAY — Post-Quantum Perps on Solana</title>
+<meta name="description" content="Perpetual futures on Solana where your margin account is owned by a hash-based Winternitz key verified on-chain. Ed25519 only pays gas." />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%230b0f14'/%3E%3Cpath d='M16 6a10 10 0 1 0 6.2 17.9L26 27l1.4-1.4-3.8-3.8A10 10 0 0 0 16 6Zm0 3a7 7 0 1 1 0 14 7 7 0 0 1 0-14Z' fill='%2387e3ff'/%3E%3C/svg%3E" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="style.css" />
+<script type="importmap">
+{ "imports": {
+  "@solana/web3.js": "https://esm.sh/@solana/web3.js@1.98.4",
+  "@noble/hashes/sha3": "https://esm.sh/@noble/hashes@1.8.0/sha3"
+} }
+</script>
+<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 32 32" width="26" height="26"><path d="M16 6a10 10 0 1 0 6.2 17.9L26 27l1.4-1.4-3.8-3.8A10 10 0 0 0 16 6Zm0 3a7 7 0 1 1 0 14 7 7 0 0 1 0-14Z" fill="currentColor"/></svg>
+    <span class="name">QDAY</span><span class="tag">post-quantum perps</span>
+  </div>
+  <nav class="tabs">
+    <button class="tab on" data-view="trade">Trade</button>
+    <button class="tab" data-view="vault">Quantum Vault</button>
+    <button class="tab" data-view="risk">Liquidations</button>
+    <button class="tab" data-view="how">How it works</button>
+  </nav>
+  <div class="right">
+    <span class="net" id="net">devnet</span>
+    <button class="btn ghost" id="connect">Connect gas wallet</button>
+  </div>
+</header>
+
+<div class="banner hidden" id="pendingBanner"></div>
+
+<main>
+  <!-- TRADE -->
+  <section class="view on" id="view-trade">
+    <div class="markets" id="markets"></div>
+    <div class="grid">
+      <div class="card chartcard">
+        <div class="chead">
+          <div><span class="sym" id="cSym">SOL-PERP</span> <span class="mono big" id="cPx">—</span></div>
+          <div class="muted small" id="cOracle">oracle —</div>
+        </div>
+        <div id="chart"></div>
+      </div>
+
+      <div class="card ticket">
+        <div class="seg" id="side">
+          <button class="on long" data-side="1">Long</button>
+          <button class="short" data-side="-1">Short</button>
+        </div>
+        <label class="lbl">Size (USD)</label>
+        <div class="inp"><input id="size" type="number" min="0" step="1" placeholder="0" /><span>USD</span></div>
+        <div class="levs" id="levs">
+          <button data-l="1">1×</button><button data-l="2">2×</button><button data-l="5">5×</button><button data-l="10">10×</button><button data-l="20">20×</button>
+        </div>
+        <dl class="kv">
+          <dt>Quantity</dt><dd class="mono" id="tQty">—</dd>
+          <dt>Oracle price</dt><dd class="mono" id="tPx">—</dd>
+          <dt>Worst price (1%)</dt><dd class="mono" id="tLimit">—</dd>
+          <dt>Fee</dt><dd class="mono" id="tFee">—</dd>
+          <dt>Account leverage after</dt><dd class="mono" id="tLev">—</dd>
+          <dt>Est. liquidation</dt><dd class="mono" id="tLiq">—</dd>
+        </dl>
+        <button class="btn primary wide" id="submit">Sign with one-time key</button>
+        <div class="sigline" id="sigline">Signed by a Winternitz one-time key · ed25519 only pays gas</div>
+      </div>
+
+      <div class="card acctcard">
+        <div class="row between"><h3>Account</h3><span class="pill" id="health">—</span></div>
+        <dl class="kv">
+          <dt>Collateral</dt><dd class="mono" id="aColl">—</dd>
+          <dt>Unrealized PnL</dt><dd class="mono" id="aUpnl">—</dd>
+          <dt>Equity</dt><dd class="mono" id="aEq">—</dd>
+          <dt>Open notional</dt><dd class="mono" id="aNt">—</dd>
+          <dt>Realized PnL (net fees)</dt><dd class="mono" id="aRpnl">—</dd>
+          <dt>One-time key</dt><dd class="mono" id="aKey">—</dd>
+        </dl>
+        <div class="row gap">
+          <button class="btn" id="depositBtn">Deposit SOL</button>
+          <button class="btn" id="withdrawBtn">Withdraw</button>
+        </div>
+      </div>
+
+      <div class="card poscard">
+        <h3>Positions</h3>
+        <div class="tablewrap"><table class="tbl" id="posTbl">
+          <thead><tr><th>Market</th><th>Side</th><th>Size</th><th>Entry</th><th>Mark</th><th>PnL</th><th>Liq.</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+        <div class="empty" id="posEmpty">No open positions.</div>
+      </div>
+
+      <div class="card poolcard">
+        <h3>Liquidity pool</h3>
+        <dl class="kv" id="poolKv"></dl>
+      </div>
+
+      <div class="card logcard">
+        <h3>Activity</h3>
+        <ol class="log" id="log"></ol>
+      </div>
+    </div>
+  </section>
+
+  <!-- VAULT -->
+  <section class="view" id="view-vault">
+    <div class="narrow">
+      <div class="card">
+        <h2>Your quantum vault</h2>
+        <p class="muted">Your margin account isn't owned by an ed25519 key. It's owned by a chain of <b>Winternitz one-time keys</b>, all derived from a 32-byte seed that never leaves this browser. Every order reveals one key and commits to the next. The program checks the signature itself with keccak, so breaking ed25519 doesn't get anyone into your funds.</p>
+        <dl class="kv wide">
+          <dt>Account address</dt><dd class="mono" id="vAddr">—</dd>
+          <dt>Account ID (root of key #0)</dt><dd class="mono" id="vId">—</dd>
+          <dt>Current key</dt><dd class="mono" id="vNonce">—</dd>
+          <dt>Current public root</dt><dd class="mono" id="vRoot">—</dd>
+        </dl>
+        <div class="row gap wrap">
+          <button class="btn" id="revealSeed">Reveal seed</button>
+          <button class="btn" id="exportSeed">Download backup</button>
+          <button class="btn" id="importSeed">Import seed</button>
+          <button class="btn danger" id="newSeed">New vault</button>
+        </div>
+        <pre class="seed hidden" id="seedBox"></pre>
+        <p class="warn">Back the seed up. It's the only way into this account: there's no wallet recovery and no admin key.</p>
+      </div>
+      <div class="card">
+        <h2>Last signature</h2>
+        <p class="muted">30 hash chains, each 24 bytes. A bar's height is how far along its chain the signature reveals; the program hashes the rest of the way up to the public key. The last two chains are the checksum, which goes down when the message digits go up, so nobody can stretch an old signature into a new one.</p>
+        <canvas id="sigViz" width="900" height="180"></canvas>
+        <div class="muted small mono" id="sigMeta">No signature yet.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- RISK -->
+  <section class="view" id="view-risk">
+    <div class="narrow wide2">
+      <div class="card">
+        <div class="row between"><h2>All accounts</h2><button class="btn" id="scan">Rescan</button></div>
+        <p class="muted">Liquidation is permissionless and needs no signature from the account. If equity falls below maintenance margin, anyone can close the positions at the oracle price and keep a bonus.</p>
+        <div class="tablewrap"><table class="tbl" id="riskTbl">
+          <thead><tr><th>Account</th><th>Key #</th><th>Collateral</th><th>Notional</th><th>Equity</th><th>Margin ratio</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- HOW -->
+  <section class="view" id="view-how">
+    <div class="narrow prose">
+      <div class="card">
+        <h2>Why "Q-Day"?</h2>
+        <p>Every Solana wallet is an ed25519 key. Shor's algorithm on a big enough quantum computer recovers an ed25519 private key from its public key, and on Solana the public key <i>is</i> your address. Q-Day is the day that machine arrives. After it, any account controlled only by ed25519 can be drained by whoever has one.</p>
+        <p>Perp DEXs hold leveraged positions and collateral for months. QDAY moves custody off ed25519 now, onto hash-based signatures that quantum computers don't meaningfully break, so there's no deadline to race.</p>
+      </div>
+      <div class="card">
+        <h2>How custody works</h2>
+        <ol>
+          <li><b>Seed.</b> Your browser makes 32 random bytes. One-time secret key <code>k</code> is <code>keccak("QDAY/sk" ‖ seed ‖ k ‖ chain)</code>.</li>
+          <li><b>Key.</b> Each key is 30 chains of 24-byte keccak values (Winternitz, w = 256). The public key is every chain hashed 255 times; the account stores only its 32-byte root.</li>
+          <li><b>Account.</b> Your margin account lives at <code>PDA("acct", root₀)</code>. No ed25519 key owns it.</li>
+          <li><b>Order.</b> The browser hashes <i>(program, account, nonce, order, next root)</i> to 28 bytes, adds a 2-byte checksum, and reveals each chain that far along. That's a 720-byte signature inside a 1,145-byte transaction.</li>
+          <li><b>Verify.</b> The program finishes every chain with the <code>sol_keccak256</code> syscall (about 4,000 hashes, roughly 650k CU), checks the root, runs the order, and rotates to the next key.</li>
+          <li><b>Gas.</b> Phantom or any other wallet only pays the fee. It can't change the order, because the order is inside the hash signature.</li>
+        </ol>
+      </div>
+      <div class="card">
+        <h2>One-time keys, used once</h2>
+        <p>A Winternitz key that signs two different messages leaks enough to forge a third. QDAY enforces single use in two places:</p>
+        <ul>
+          <li><b>On-chain:</b> once a signature verifies, the key rotates <i>even if the order is rejected</i> (slippage, margin, stale oracle). A key is never left half-spent.</li>
+          <li><b>In the browser:</b> a signed order is saved before it's broadcast. If it doesn't land, the app re-sends those exact bytes and never signs anything else with that key.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h2>The perp engine</h2>
+        <ul>
+          <li>SOL, BTC and ETH perps priced by Pyth pull-oracle accounts (PriceUpdateV2, full Wormhole verification). Any account with the right feed id is accepted, so fresh updates work.</li>
+          <li>Cross-margin, SOL collateral, up to 20× leverage, 2.5% maintenance margin, 0.10% fee.</li>
+          <li>A pool is the counterparty to every trade, Jupiter-Perps style. Net open interest per market is capped at half the pool's value.</li>
+          <li>Permissionless liquidation with a 0.5%-of-notional bonus.</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h2>Honest limits</h2>
+        <ul>
+          <li>Devnet only. Not audited. The oracle staleness limit is 24 h because devnet Pyth feeds update rarely; mainnet would use about 30 s.</li>
+          <li>24-byte chains give 192-bit classical and about 96-bit quantum (Grover) preimage security. That's within NIST's level 1 range for hash-based signatures, but it is a trade-off to fit Solana's 1,232-byte transaction limit.</li>
+          <li>Pool admin, oracle program and the Solana validator set still run on ed25519. QDAY protects <i>your</i> custody; making the rest of the chain quantum-safe is a protocol-level change.</li>
+          <li>No funding rate or LP shares yet. The pool is seeded by the deployer.</li>
+        </ul>
+        <p class="muted small" id="progLinks"></p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<dialog id="dlg"><form method="dialog" class="dlg">
+  <h3 id="dlgTitle"></h3>
+  <p class="muted" id="dlgText"></p>
+  <div class="inp"><input id="dlgInput" /><span id="dlgUnit"></span></div>
+  <div class="row gap end"><button class="btn ghost" value="cancel">Cancel</button><button class="btn primary" value="ok" id="dlgOk">OK</button></div>
+</form></dialog>
+
+<div class="toast hidden" id="toast"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
