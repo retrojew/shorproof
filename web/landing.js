@@ -27,9 +27,11 @@ const usd = (v, d = 0) => "$" + v.toLocaleString("en-US", { minimumFractionDigit
 async function stats() {
   try {
     const infos = await conn.getMultipleAccountsInfo([Q.POOL, ...Q.ORACLE_KEYS]);
-    const px = [1, 2, 3].map((i) => (infos[i] ? Q.decodePyth(infos[i].data).price : 0));
-    $("sTick").innerHTML = Q.MARKETS.map((m, i) => `<span>${m.sym}<b>${px[i] ? usd(px[i], px[i] > 1000 ? 0 : 2) : "—"}</b></span>`).join("");
-    if (infos[0]) {
+    const px = Q.MARKETS.map((_, i) => (infos[i + 1] ? Q.decodePyth(infos[i + 1].data).price : 0));
+    const d = (v) => (v > 1000 ? 0 : v >= 1 ? 2 : Math.min(9, 2 - Math.floor(Math.log10(v))));
+    const items = Q.MARKETS.map((m, i) => `<span>${m.sym}<b>${px[i] ? usd(px[i], d(px[i])) : "—"}</b></span>`).join("");
+    $("sTick").innerHTML = `<div class="trail">${items}${items}</div>`;
+    if (infos[0]?.data.length === Q.POOL_LEN) {
       const p = Q.decodePool(infos[0].data);
       const rent = await conn.getMinimumBalanceForRentExemption(Q.POOL_LEN);
       tween($("sPool"), ((infos[0].lamports - rent) / 1e9) * px[0], (v) => usd(v));

@@ -143,3 +143,8 @@
   .thread .knot { width: 6px; height: 6px; }
   .thread .rev { width: 2px; }
 }
+.tick { justify-content: flex-start !important; -webkit-mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent); mask-image: linear-gradient(90deg, transparent, #000 12%, #000 88%, transparent); }
+.tick .trail { display: flex; gap: 22px; padding-right: 22px; animation: tickrail 48s linear infinite; }
+.tick:hover .trail { animation-play-state: paused; }
+@keyframes tickrail { to { transform: translateX(-50%); } }
+@media (prefers-reduced-motion: reduce) { .tick .trail { animation: none; } }

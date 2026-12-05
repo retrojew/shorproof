@@ -1,4 +1,4 @@
-import { Connection, PublicKey, Transaction, SystemProgram, Keypair, LAMPORTS_PER_SOL } from "@solana/web3.js";
+import { Connection, PublicKey, SystemProgram, Keypair, LAMPORTS_PER_SOL } from "@solana/web3.js";
 import { CONFIG } from "./config.js";
 import * as Q from "./client.js";
 import { digits, verifyCost, MSG_DIGITS } from "./wots.js";
@@ -12,12 +12,14 @@ const ERR = { 6000: "bad instruction data", 6001: "bad account", 6002: "bad orac
 const S = {
   m: 0, side: 1, wallet: null, walletPk: null, burner: null,
   seed: null, kr: null, acct: null, acctLamports: 0, rent: 0, pool: null, poolLamports: 0, poolRent: 0,
-  prices: [0, 0, 0], oracles: [null, null, null], lastSig: null, busy: false,
+  prices: Q.MARKETS.map(() => 0), oracles: Q.MARKETS.map(() => null), lastSig: null, busy: false,
 };
 
 // ---------- utils ----------
 const fmtUsd = (v, d = 2) => (v < 0 ? "-$" : "$") + Math.abs(v).toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
-const pxDec = (v) => (v >= 1000 ? 2 : v >= 10 ? 3 : 4);
+const pxDec = (v) => (v >= 1000 ? 2 : v >= 10 ? 3 : v >= 1 || !(v > 0) ? 4 : Math.min(10, 3 - Math.floor(Math.log10(v))));
+const fmtQty = (q) => { const a = Math.abs(q); return a >= 1000 ? a.toLocaleString("en-US", { maximumFractionDigits: 0 }) : a.toFixed(a < 1 ? 5 : 3); };
+const isStale = (o) => !o || Date.now() / 1000 - o.publishTime > (S.pool?.maxStale || 86400);
 const fmtPx = (v) => fmtUsd(v, pxDec(v));
 const fmtSol = (l) => (l / LAMPORTS_PER_SOL).toLocaleString("en-US", { maximumFractionDigits: 4 }) + " SOL";
 const short = (s) => s.slice(0, 4) + "…" + s.slice(-4);
@@ -80,12 +82,10 @@ async function connect() {
 }
 async function sendTx(ixs, label, onSent) {
   if (!S.walletPk) await connect();
-  const tx = new Transaction().add(...ixs);
-  tx.feePayer = S.walletPk;
-  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash();
-  tx.recentBlockhash = blockhash;
+  // v0 transaction: the 12 oracle accounts resolve through the lookup table, keeping signed orders under 1,232 bytes.
+  const { tx, blockhash, lastValidBlockHeight } = await Q.buildTx(conn, S.walletPk, ixs, await Q.lookupTable(conn));
   let raw;
-  if (S.burner) { tx.sign(S.burner); raw = tx.serialize(); }
+  if (S.burner) { tx.sign([S.burner]); raw = tx.serialize(); }
   else raw = (await S.wallet.signTransaction(tx)).serialize();
   const sig = await conn.sendRawTransaction(raw, { skipPreflight: false });
   onSent?.(sig);
@@ -177,16 +177,18 @@ function flipKey() { const b = $("keyNo"); b.classList.remove("flip"); void b.of
 // ---------- data ----------
 async function refresh() {
   const infos = await conn.getMultipleAccountsInfo([Q.POOL, ...Q.ORACLE_KEYS, S.kr.address]);
-  if (infos[0]) { S.pool = Q.decodePool(infos[0].data); S.poolLamports = infos[0].lamports; }
-  for (let m = 0; m < 3; m++) if (infos[1 + m]) { S.oracles[m] = Q.decodePyth(infos[1 + m].data); S.prices[m] = S.oracles[m].price; }
-  if (infos[4]) { S.acct = Q.decodeAcct(infos[4].data); S.acctLamports = infos[4].lamports; } else { S.acct = null; S.acctLamports = 0; }
+  if (infos[0]?.data.length === Q.POOL_LEN) { S.pool = Q.decodePool(infos[0].data); S.poolLamports = infos[0].lamports; } else S.pool = null;
+  const N = Q.MARKETS.length;
+  for (let m = 0; m < N; m++) if (infos[1 + m]) { S.oracles[m] = Q.decodePyth(infos[1 + m].data); S.prices[m] = S.oracles[m].price; }
+  const ai = infos[1 + N];
+  if (ai && ai.data.length === Q.ACCT_LEN) { S.acct = Q.decodeAcct(ai.data); S.acctLamports = ai.lamports; } else { S.acct = null; S.acctLamports = 0; }
   if (!S.rent) [S.rent, S.poolRent] = await Promise.all([conn.getMinimumBalanceForRentExemption(Q.ACCT_LEN), conn.getMinimumBalanceForRentExemption(Q.POOL_LEN)]);
   const p = pending();
   if (p && S.acct && S.acct.nonce > p.nonce) ls.set(pendingKey(), null);
   render(); tickChart();
 }
 const collSol = () => Math.max(0, S.acctLamports - S.rent) / LAMPORTS_PER_SOL;
-const positions = () => S.acct?.positions || [{ qty: 0, entry: 0 }, { qty: 0, entry: 0 }, { qty: 0, entry: 0 }];
+const positions = () => S.acct?.positions || Q.MARKETS.map(() => ({ qty: 0, entry: 0 }));
 const maintBps = () => S.pool?.maintBps || 250;
 
 // ---------- render ----------
@@ -199,12 +201,12 @@ function render() {
   mk.forEach((x, i) => {
     const o = S.oracles[i];
     $("markets").children[i].classList.toggle("on", i === S.m);
-    if (o) { tween($("mp" + i), o.price, (v) => fmtUsd(v, pxDec(o.price))); $("ma" + i).textContent = ago(o.publishTime); }
+    if (o) { tween($("mp" + i), o.price, (v) => fmtUsd(v, pxDec(o.price))); $("ma" + i).textContent = ago(o.publishTime); $("ma" + i).classList.toggle("stale", isStale(o)); }
   });
   const o = S.oracles[S.m], px = S.prices[S.m];
   $("cSym").textContent = mk[S.m].sym;
   if (px) tween($("cPx"), px, (v) => fmtUsd(v, pxDec(px)));
-  $("cOracle").innerHTML = o ? `<span>Pyth <a href="${EXPL(mk[S.m].oracle.toBase58(), "address")}" target="_blank">${short(mk[S.m].oracle.toBase58())}</a></span><span>conf ±${fmtPx(o.conf)}</span><span>updated ${ago(o.publishTime)} ago</span>` : "";
+  $("cOracle").innerHTML = o ? `<span>Pyth <a href="${EXPL(mk[S.m].oracle.toBase58(), "address")}" target="_blank">${short(mk[S.m].oracle.toBase58())}</a></span><span>conf ±${fmtPx(o.conf)}</span><span class="${isStale(o) ? "stale" : ""}">updated ${ago(o.publishTime)} ago${isStale(o) ? " · stale" : ""}</span>` : "";
 
   // account
   const pos = positions(), coll = collSol();
@@ -241,7 +243,7 @@ function render() {
   const fee = size * (S.pool?.feeBps || 10) / 1e4;
   const coll2 = coll - fee / (S.prices[0] || 1);
   const h2 = Q.health(coll2, newPos, S.prices);
-  $("tQty").textContent = qty ? `${qty.toFixed(qty < 1 ? 5 : 3)} ${mk[S.m].sym}` : "—";
+  $("tQty").textContent = qty ? `${fmtQty(qty)} ${mk[S.m].sym}` : "—";
   $("tPx").textContent = px ? fmtPx(px) : "—";
   $("tLimit").textContent = px ? fmtPx(px * (1 + 0.01 * S.side)) : "—";
   $("tFee").textContent = size ? fmtUsd(fee, 4) : "—";
@@ -256,9 +258,10 @@ function render() {
   $("side").classList.toggle("short", S.side < 0);
   document.querySelectorAll("#side button").forEach((b) => b.classList.toggle("on", +b.dataset.side === S.side));
   const sb = $("submit");
-  sb.disabled = S.busy || (S.acct && !size);
+  const stale = isStale(o);
+  sb.disabled = S.busy || (S.acct && (!size || stale));
   sb.className = "go " + (S.busy ? "busy " : "") + (!S.acct ? "idle" : S.side > 0 ? "" : "short");
-  $("submitTxt").textContent = S.busy ? "Signing & settling…" : !S.acct ? "Open a vault to start" : `${S.side > 0 ? "Long" : "Short"} ${mk[S.m].sym} · sign with key #${S.acct.nonce}`;
+  $("submitTxt").textContent = S.busy ? "Signing & settling…" : !S.acct ? "Open a vault to start" : stale ? `${mk[S.m].sym} oracle is stale · waiting for a Pyth update` : `${S.side > 0 ? "Long" : "Short"} ${mk[S.m].sym} · sign with key #${S.acct.nonce}`;
 
   // positions
   let n = 0;
@@ -267,7 +270,7 @@ function render() {
     n++;
     const mark = S.prices[i], pnl = p.qty * (mark - p.entry);
     const lq = Q.liqPrice(coll, pos, S.prices, i, maintBps());
-    return `<tr><td>${mk[i].sym}-PERP</td><td><span class="tag ${p.qty > 0 ? "l" : "s"}">${p.qty > 0 ? "LONG" : "SHORT"}</span></td><td>${Math.abs(p.qty).toFixed(4)} <span class="dim">${fmtUsd(Math.abs(p.qty) * mark, 0)}</span></td><td>${fmtPx(p.entry)}</td><td>${fmtPx(mark)}</td><td>${signedUsd(pnl)}</td><td>${lq ? fmtPx(lq) : "—"}</td><td><button class="btn sm" data-close="${i}" ${S.busy ? "disabled" : ""}>Close</button></td></tr>`;
+    return `<tr><td>${mk[i].sym}-PERP</td><td><span class="tag ${p.qty > 0 ? "l" : "s"}">${p.qty > 0 ? "LONG" : "SHORT"}</span></td><td>${fmtQty(p.qty)} <span class="dim">${fmtUsd(Math.abs(p.qty) * mark, 0)}</span></td><td>${fmtPx(p.entry)}</td><td>${fmtPx(mark)}</td><td>${signedUsd(pnl)}</td><td>${lq ? fmtPx(lq) : "—"}</td><td><button class="btn sm" data-close="${i}" ${S.busy ? "disabled" : ""}>Close</button></td></tr>`;
   }).join("");
   const tb = $("posTbl").querySelector("tbody");
   if (tb.dataset.sig !== rows.replace(/<span class="(up|down)">[^<]*<\/span>|\$[\d,.]+/g, "")) { tb.innerHTML = rows; tb.dataset.sig = rows.replace(/<span class="(up|down)">[^<]*<\/span>|\$[\d,.]+/g, ""); }
@@ -279,8 +282,8 @@ function render() {
   // pool
   if (S.pool) {
     const poolSol = (S.poolLamports - S.poolRent) / LAMPORTS_PER_SOL;
-    const oi = mk.map((x, i) => `<dt>${x.sym} OI long / short</dt><dd class="mono">${fmtUsd((S.pool.long[i] / 1e6) * S.prices[i], 0)} / ${fmtUsd((S.pool.short[i] / 1e6) * S.prices[i], 0)}</dd>`).join("");
-    $("poolKv").innerHTML = `<dt>Liquidity</dt><dd class="mono">${poolSol.toFixed(3)} SOL · ${fmtUsd(poolSol * S.prices[0], 0)}</dd>${oi}
+    const oi = mk.map((x, i) => (!S.pool.long[i] && !S.pool.short[i]) ? "" : `<dt>${x.sym} OI long / short</dt><dd class="mono">${fmtUsd((S.pool.long[i] / 1e6) * S.prices[i], 0)} / ${fmtUsd((S.pool.short[i] / 1e6) * S.prices[i], 0)}</dd>`).join("");
+    $("poolKv").innerHTML = `<dt>Liquidity</dt><dd class="mono">${poolSol.toFixed(3)} SOL · ${fmtUsd(poolSol * S.prices[0], 0)}</dd><dt>Markets</dt><dd class="mono">${mk.length} perps · ${S.pool.maxLev}× max</dd>${oi}
       <dt>Volume · trades</dt><dd class="mono">${fmtUsd(S.pool.volumeUsd, 0)} · ${S.pool.trades}</dd>
       <dt>Fees earned</dt><dd class="mono">${fmtSol(S.pool.feesLamports)}</dd>`;
   } else $("poolKv").innerHTML = `<dt>Pool</dt><dd class="mono">not initialised</dd>`;
@@ -405,7 +408,7 @@ $("submit").onclick = () => {
   const px = S.prices[S.m], size = +$("size").value;
   if (!px || !size) return;
   const qty = (size / px) * S.side;
-  runSigned(3, { market: S.m, qty, limitPx: px * (1 + 0.01 * S.side) }, `${S.side > 0 ? "Long" : "Short"} ${Math.abs(qty).toFixed(4)} ${Q.MARKETS[S.m].sym}`);
+  runSigned(3, { market: S.m, qty, limitPx: px * (1 + 0.01 * S.side) }, `${S.side > 0 ? "Long" : "Short"} ${fmtQty(qty)} ${Q.MARKETS[S.m].sym}`);
 };
 $("posTbl").onclick = (e) => {
   const i = e.target.dataset?.close; if (i == null) return;
@@ -413,7 +416,7 @@ $("posTbl").onclick = (e) => {
   runSigned(3, { market: +i, qty: -p.qty, limitPx: px * (1 + 0.01 * Math.sign(-p.qty)) }, `Close ${Q.MARKETS[+i].sym}`);
 };
 $("depositBtn").onclick = async () => {
-  const v = await ask(S.acct ? "Deposit SOL" : "Open your vault", S.acct ? "Send SOL collateral from your gas wallet into your vault." : "Creates your margin account at PDA(\"acct\", root₀) and deposits collateral. Your wallet pays, but never controls the account.", "0.5", "SOL");
+  const v = await ask(S.acct ? "Deposit SOL" : "Open your vault", S.acct ? "Send SOL collateral from your gas wallet into your vault." : "Creates your margin account at PDA(\"acct2\", root₀) and deposits collateral. Your wallet pays, but never controls the account.", "0.5", "SOL");
   const amt = Math.round(+v * LAMPORTS_PER_SOL); if (!amt || amt < 0) return;
   S.busy = true; render();
   try {

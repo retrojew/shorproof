@@ -1,2 +1,18 @@
-{ "name": "qday", "private": true, "type": "module",
-  "dependencies": { "@noble/hashes": "1.8.0", "@solana/web3.js": "1.98.4" } }
+{
+  "name": "qday",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@noble/hashes": "1.8.0",
+    "@solana/web3.js": "1.98.4"
+  },
+  "devDependencies": {
+    "@pythnetwork/hermes-client": "^2.1.0",
+    "@pythnetwork/pyth-solana-receiver": "^0.13.0"
+  },
+  "overrides": {
+    "jito-ts": {
+      "@solana/web3.js": "1.98.4"
+    }
+  }
+}

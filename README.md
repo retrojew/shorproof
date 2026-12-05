@@ -28,7 +28,7 @@ On Solana your address *is* your ed25519 public key. Shor's algorithm turns a pu
 
 ## Perp engine
 
-- SOL, BTC and ETH perps priced from Pyth pull-oracle `PriceUpdateV2` accounts. The program checks the owner, Full verification and the feed id, so any fresh update account works.
+- 12 perps (SOL, BTC, ETH, HYPE, JUP, BONK, WIF, JTO, PYTH, RAY, DOGE, SUI) priced from Pyth pull-oracle `PriceUpdateV2` accounts. The program checks the owner, Full verification and the feed id, so any fresh update account works. Prices are normalised to 1e-12 USD so sub-cent assets like BONK keep full precision. Signed orders carry all 12 oracle accounts, so they're sent as v0 transactions through an address lookup table (`scripts/alt.mjs`): about 1,075 of 1,232 bytes.
 - Cross-margin with SOL collateral. Max 20× leverage, 2.5% maintenance, 0.10% fee. Slippage is guarded by a signed limit price.
 - A pool is counterparty to every trade (Jupiter-Perps style). Net OI per market is capped at 50% of the pool's value.
 - Permissionless liquidation with a 0.5%-of-notional bonus. The UI has a live scanner over all accounts.

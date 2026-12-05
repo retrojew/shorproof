@@ -2,7 +2,7 @@
 // usage: node scripts/e2e.mjs <keypair.json> [poolFundSol]
 import fs from "node:fs";
 import crypto from "node:crypto";
-import { Connection, Keypair, Transaction, SystemProgram, LAMPORTS_PER_SOL, sendAndConfirmTransaction } from "@solana/web3.js";
+import { Connection, PublicKey, Keypair, Transaction, SystemProgram, LAMPORTS_PER_SOL, sendAndConfirmTransaction } from "@solana/web3.js";
 import { CONFIG } from "../web/config.js";
 import * as Q from "../web/client.js";
 import { rootFromSig } from "../web/wots.js";
@@ -10,9 +10,12 @@ import { rootFromSig } from "../web/wots.js";
 const payer = Keypair.fromSecretKey(Uint8Array.from(JSON.parse(fs.readFileSync(process.argv[2]))));
 const fund = Number(process.argv[3] || 0);
 const c = new Connection(process.env.RPC || CONFIG.rpc, "confirmed");
+const ALT = process.env.ALT ? (await c.getAddressLookupTable(new PublicKey(process.env.ALT))).value : await Q.lookupTable(c);
 const send = async (label, ...ixs) => {
-  const tx = new Transaction().add(...ixs);
-  const sig = await sendAndConfirmTransaction(c, tx, [payer], { commitment: "confirmed" });
+  const { tx, blockhash, lastValidBlockHeight } = await Q.buildTx(c, payer.publicKey, ixs, ALT); tx.sign([payer]);
+  const sig = await c.sendTransaction(tx);
+  const r = await c.confirmTransaction({ signature: sig, blockhash, lastValidBlockHeight }, "confirmed");
+  if (r.value.err) throw new Error(label + " failed " + JSON.stringify(r.value.err));
   const t = await c.getTransaction(sig, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
   console.log(`✓ ${label}  CU=${t.meta.computeUnitsConsumed}  size=${tx.serialize().length}B  ${sig.slice(0, 16)}…`);
   t.meta.logMessages.filter((l) => l.includes("qday")).forEach((l) => console.log("   ", l));
@@ -64,6 +67,18 @@ if ((await nonce()) !== n0 + 1) throw new Error("key did not rotate");
 // 6. close
 s = Q.signedIx(kr, await nonce(), 3, { market: 0, qty: -0.5 });
 await send("close 0.5 SOL", Q.computeIx(), s.ix);
+
+// 6b. a small-price market (BONK, slot 5) exercises the 1e-12 price scale
+{
+  const bonk = Q.MARKETS.findIndex((m) => m.sym === "BONK");
+  const px = Q.decodePyth((await c.getAccountInfo(Q.ORACLE_KEYS[bonk])).data).price;
+  const q = Math.round(5 / px);
+  s = Q.signedIx(kr, await nonce(), 3, { market: bonk, qty: q, limitPx: px * 1.01 });
+  await send(`long ${q} BONK @ ${px}`, Q.computeIx(), s.ix);
+  console.log("  bonk pos", Q.decodeAcct((await c.getAccountInfo(kr.address)).data).positions[bonk]);
+  s = Q.signedIx(kr, await nonce(), 3, { market: bonk, qty: -q, limitPx: px * 0.99 });
+  await send("close BONK", Q.computeIx(), s.ix);
+}
 
 // 7. withdraw everything free
 const info = await c.getAccountInfo(kr.address);

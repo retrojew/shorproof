@@ -1,6 +1,6 @@
 // QDAY protocol client — instruction builders and account decoders (browser + node).
 import {
-  PublicKey, TransactionInstruction, SystemProgram, ComputeBudgetProgram,
+  PublicKey, TransactionInstruction, SystemProgram, ComputeBudgetProgram, TransactionMessage, VersionedTransaction,
 } from "@solana/web3.js";
 import { secretKey, publicRoot, sign, messageDigest, verifyCost, concat } from "./wots.js";
 import { CONFIG } from "./config.js";
@@ -9,8 +9,13 @@ export const PROGRAM_ID = new PublicKey(CONFIG.programId);
 export const [POOL] = PublicKey.findProgramAddressSync([new TextEncoder().encode("pool")], PROGRAM_ID);
 export const MARKETS = CONFIG.markets.map((m) => ({ ...m, oracle: new PublicKey(m.oracle) }));
 export const ORACLE_KEYS = MARKETS.map((m) => m.oracle);
-export const POOL_LEN = 214, ACCT_LEN = 130;
-export const QTY = 1e6, PX = 1e8, USD = 1e6;
+export const NM = 12; // market slots on-chain
+export const POOL_LEN = 46 + 32 * NM + 8 * NM * 2 + 24, ACCT_LEN = 74 + 16 * NM + 8;
+export const QTY = 1e6, PX = 1e12, USD = 1e6;
+const SLOTS = [...Array(NM).keys()];
+/** Pad the market list to NM oracle slots (unlisted slots point at the system program; never read). */
+export const ORACLE_SLOTS = SLOTS.map((m) => ORACLE_KEYS[m] || SystemProgram.programId);
+const pxToInt = (p) => BigInt(Math.round(p * PX)); // USD → 1e-12 units (float rounding only affects digits far below a tick)
 
 const enc = new TextEncoder();
 const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
@@ -26,7 +31,7 @@ function le(n, bytes, signed = false) {
 }
 
 export function acctAddress(root0) {
-  return PublicKey.findProgramAddressSync([enc.encode("acct"), root0], PROGRAM_ID)[0];
+  return PublicKey.findProgramAddressSync([enc.encode("acct2"), root0], PROGRAM_ID)[0];
 }
 
 /** Derive everything a client needs from the master seed. */
@@ -40,13 +45,14 @@ export function keyring(seed) {
 export function decodePool(d) {
   const v = new DataView(d.buffer, d.byteOffset, d.byteLength);
   const u64 = (o) => Number(v.getBigUint64(o, true));
-  const feeds = [0, 1, 2].map((m) => hex(d.subarray(46 + 32 * m, 78 + 32 * m)));
+  const feeds = SLOTS.map((m) => hex(d.subarray(46 + 32 * m, 78 + 32 * m)));
+  const L = 46 + 32 * NM, S = L + 8 * NM, F = S + 8 * NM;
   return {
     admin: new PublicKey(d.subarray(2, 34)),
     feeBps: v.getUint16(34, true), maxLev: v.getUint16(36, true), maintBps: v.getUint16(38, true),
     liqBps: v.getUint16(40, true), maxStale: v.getUint32(42, true), feeds,
-    long: [0, 1, 2].map((m) => u64(142 + 8 * m)), short: [0, 1, 2].map((m) => u64(166 + 8 * m)),
-    feesLamports: u64(190), trades: u64(198), volumeUsd: u64(206) / USD,
+    long: SLOTS.map((m) => u64(L + 8 * m)), short: SLOTS.map((m) => u64(S + 8 * m)),
+    feesLamports: u64(F), trades: u64(F + 8), volumeUsd: u64(F + 16) / USD,
   };
 }
 
@@ -54,11 +60,11 @@ export function decodeAcct(d) {
   const v = new DataView(d.buffer, d.byteOffset, d.byteLength);
   return {
     id: d.slice(2, 34), root: d.slice(34, 66), nonce: Number(v.getBigUint64(66, true)),
-    positions: [0, 1, 2].map((m) => ({
+    positions: SLOTS.map((m) => ({
       qty: Number(v.getBigInt64(74 + 16 * m, true)) / QTY,
       entry: Number(v.getBigInt64(82 + 16 * m, true)) / PX,
     })),
-    realizedUsd: Number(v.getBigInt64(122, true)) / USD,
+    realizedUsd: Number(v.getBigInt64(74 + 16 * NM, true)) / USD,
   };
 }
 
@@ -105,7 +111,8 @@ export function liqPrice(collSol, positions, prices, m, maintBps) {
 
 // ---------- instructions ----------
 export function ixInitPool(admin, { feeBps, maxLev, maintBps, liqBps, maxStale, feeds }) {
-  const data = concat(Uint8Array.of(0), le(feeBps, 2), le(maxLev, 2), le(maintBps, 2), le(liqBps, 2), le(maxStale, 4), ...feeds.map(fromHex));
+  const all = SLOTS.map((m) => (feeds[m] ? fromHex(feeds[m]) : new Uint8Array(32)));
+  const data = concat(Uint8Array.of(0), le(feeBps, 2), le(maxLev, 2), le(maintBps, 2), le(liqBps, 2), le(maxStale, 4), ...all);
   return new TransactionInstruction({
     programId: PROGRAM_ID, data,
     keys: [
@@ -128,7 +135,7 @@ export function ixOpen(payer, root0, depositLamports) {
   });
 }
 
-const oracleMetas = (oracles = ORACLE_KEYS) => oracles.map((pubkey) => ({ pubkey, isSigner: false, isWritable: false }));
+const oracleMetas = (oracles = ORACLE_SLOTS) => oracles.map((pubkey) => ({ pubkey, isSigner: false, isWritable: false }));
 
 /**
  * Build a WOTS-signed instruction for key #nonce, committing to key #nonce+1.
@@ -139,7 +146,7 @@ export function signedIx(kr, nonce, op, args = {}) {
   let extra = new Uint8Array();
   const keys = [{ pubkey: kr.address, isSigner: false, isWritable: true }];
   if (op === 3) {
-    payload = concat(Uint8Array.of(args.market), le(Math.round(args.qty * QTY), 8, true), le(Math.round((args.limitPx || 0) * PX), 8, true));
+    payload = concat(Uint8Array.of(args.market), le(Math.round(args.qty * QTY), 8, true), le(pxToInt(args.limitPx || 0), 8, true));
     keys.push({ pubkey: POOL, isSigner: false, isWritable: true }, ...oracleMetas(args.oracles));
   } else if (op === 4) {
     payload = le(args.lamports, 8);
@@ -177,3 +184,16 @@ export const ixFromJson = (j) => new TransactionInstruction({
   programId: PROGRAM_ID, data: fromHex(j.data),
   keys: j.keys.map((k) => ({ pubkey: new PublicKey(k.p), isSigner: k.s, isWritable: k.w })),
 });
+
+/** Build a v0 transaction; oracle accounts resolve through the lookup table when one is configured. */
+export async function buildTx(conn, payer, ixs, alt) {
+  const { blockhash, lastValidBlockHeight } = await conn.getLatestBlockhash();
+  const msg = new TransactionMessage({ payerKey: payer, recentBlockhash: blockhash, instructions: ixs }).compileToV0Message(alt ? [alt] : []);
+  return { tx: new VersionedTransaction(msg), blockhash, lastValidBlockHeight };
+}
+let altCache = null;
+export async function lookupTable(conn) {
+  if (!CONFIG.lookupTable) return null;
+  if (!altCache) altCache = (await conn.getAddressLookupTable(new PublicKey(CONFIG.lookupTable))).value;
+  return altCache;
+}

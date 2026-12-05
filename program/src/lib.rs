@@ -21,7 +21,7 @@ use solana_program::{
     entrypoint::ProgramResult,
     keccak,
     msg,
-    program::invoke_signed,
+    program::{invoke, invoke_signed},
     program_error::ProgramError,
     pubkey,
     pubkey::Pubkey,
@@ -35,7 +35,9 @@ entrypoint!(process_instruction);
 const PYTH_RECEIVER: Pubkey = pubkey!("rec5EKMGg6MxZYaMdyBfgwp4d5rB9T1VQH5pJv5LtFJ");
 const DOMAIN: &[u8] = b"QDAY/v1";
 
-pub const MARKETS: usize = 3; // 0 = SOL (also prices collateral), 1 = BTC, 2 = ETH
+pub const MARKETS: usize = 12; // market 0 is SOL, which also prices collateral
+/// Prices are normalised to 1e-12 USD so sub-cent assets (BONK) keep precision.
+const PX: i128 = 1_000_000_000_000;
 
 // ---- WOTS parameters ----
 pub const N: usize = 24; // bytes per chain element
@@ -53,22 +55,24 @@ const P_MAINT: usize = 38;
 const P_LIQ: usize = 40;
 const P_STALE: usize = 42;
 const P_FEEDS: usize = 46;
-const P_LONG: usize = 142;
-const P_SHORT: usize = 166;
-const P_FEES: usize = 190;
-const P_TRADES: usize = 198;
-const P_VOLUME: usize = 206;
-pub const POOL_LEN: usize = 214;
+const P_LONG: usize = P_FEEDS + 32 * MARKETS;
+const P_SHORT: usize = P_LONG + 8 * MARKETS;
+const P_FEES: usize = P_SHORT + 8 * MARKETS;
+const P_TRADES: usize = P_FEES + 8;
+const P_VOLUME: usize = P_TRADES + 8;
+pub const POOL_LEN: usize = P_VOLUME + 8;
+const POOL_V1_LEN: usize = 214; // 3-market layout, migrated in place by init_pool
 
 // ---- account layout ----
-const ACCT_TAG: u8 = 9;
+const ACCT_TAG: u8 = 10;
+const ACCT_SEED: &[u8] = b"acct2";
 const A_BUMP: usize = 1;
 const A_ID: usize = 2;
 const A_ROOT: usize = 34;
 const A_NONCE: usize = 66;
-const A_POS: usize = 74; // 3 x (qty i64, entry i64)
-const A_RPNL: usize = 122;
-pub const ACCT_LEN: usize = 130;
+const A_POS: usize = 74; // MARKETS x (qty i64, entry i64)
+const A_RPNL: usize = A_POS + 16 * MARKETS;
+pub const ACCT_LEN: usize = A_RPNL + 8;
 
 // ---- errors ----
 #[repr(u32)]
@@ -143,8 +147,11 @@ pub fn wots_root(msg28: &[u8], sig: &[u8]) -> [u8; 32] {
 }
 
 // ---- oracle ----
-/// Returns price in 1e-8 USD.
+/// Returns price in 1e-12 USD.
 fn read_oracle(ai: &AccountInfo, feed: &[u8], max_stale: u32, now: i64) -> Result<i64, ProgramError> {
+    if feed.iter().all(|b| *b == 0) {
+        return Err(E::BadOracle.into()); // unlisted market slot
+    }
     if ai.owner != &PYTH_RECEIVER {
         return Err(E::BadOracle.into());
     }
@@ -166,9 +173,9 @@ fn read_oracle(ai: &AccountInfo, feed: &[u8], max_stale: u32, now: i64) -> Resul
     if now - publish > max_stale as i64 {
         return Err(E::StaleOracle.into());
     }
-    // normalise to expo -8
+    // normalise to expo -12
     let mut p = price as i128;
-    let shift = expo + 8;
+    let shift = expo + 12;
     if shift > 0 {
         for _ in 0..shift { p *= 10; }
     } else {
@@ -220,18 +227,18 @@ fn check_acct(program_id: &Pubkey, ai: &AccountInfo) -> Result<(), ProgramError>
     if d.len() != ACCT_LEN || d[0] != ACCT_TAG {
         return Err(E::BadAccount.into());
     }
-    let (pda, _) = Pubkey::find_program_address(&[b"acct", &d[A_ID..A_ID + 32]], program_id);
+    let (pda, _) = Pubkey::find_program_address(&[ACCT_SEED, &d[A_ID..A_ID + 32]], program_id);
     if ai.key != &pda {
         return Err(E::BadAccount.into());
     }
     Ok(())
 }
 
-// ---- unit conversions: qty 1e-6 base, price 1e-8 USD, usd 1e-6 ----
-fn notional(qty: i128, px: i128) -> i128 { qty.abs() * px / 100_000_000 }
-fn pnl(qty: i128, entry: i128, px: i128) -> i128 { qty * (px - entry) / 100_000_000 }
-fn lamports_to_usd(l: i128, sol: i128) -> i128 { l * sol / 100_000_000_000 }
-fn usd_to_lamports(u: i128, sol: i128) -> i128 { u * 100_000_000_000 / sol }
+// ---- unit conversions: qty 1e-6 base, price 1e-12 USD, usd 1e-6, lamports 1e-9 SOL ----
+fn notional(qty: i128, px: i128) -> i128 { qty.abs() * px / PX }
+fn pnl(qty: i128, entry: i128, px: i128) -> i128 { qty * (px - entry) / PX }
+fn lamports_to_usd(l: i128, sol: i128) -> i128 { l * sol / 1_000_000_000_000_000 }
+fn usd_to_lamports(u: i128, sol: i128) -> i128 { u * 1_000_000_000_000_000 / sol }
 
 fn positions(d: &[u8]) -> [(i128, i128); MARKETS] {
     let mut p = [(0i128, 0i128); MARKETS];
@@ -292,23 +299,57 @@ pub fn process_instruction(program_id: &Pubkey, accounts: &[AccountInfo], data: 
 }
 
 /// op 0: create or (admin) update pool params.
-/// data: fee_bps u16, max_lev u16, maint_bps u16, liq_bps u16, max_staleness u32, feeds [3][32]
+/// data: fee_bps u16, max_lev u16, maint_bps u16, liq_bps u16, max_staleness u32, feeds [MARKETS][32]
+/// A pool on the old 3-market layout is grown in place; its fee/trade/volume stats carry over.
 fn init_pool(program_id: &Pubkey, accounts: &[AccountInfo], d: &[u8]) -> ProgramResult {
     let it = &mut accounts.iter();
     let admin = next_account_info(it)?;
     let pool = next_account_info(it)?;
     let sys = next_account_info(it)?;
-    if !admin.is_signer || d.len() != 12 + 96 || sys.key != &system_program::ID {
+    if !admin.is_signer || d.len() != 12 + 32 * MARKETS || sys.key != &system_program::ID {
         return Err(E::BadData.into());
     }
     let (pda, bump) = Pubkey::find_program_address(&[b"pool"], program_id);
     if pool.key != &pda {
         return Err(E::BadAccount.into());
     }
+    let mut carry = [0u64; 3]; // fees, trades, volume
     if pool.owner == program_id {
-        let pd = pool.try_borrow_data()?;
-        if &pd[P_ADMIN..P_ADMIN + 32] != admin.key.as_ref() {
-            return Err(E::Unauthorized.into());
+        let len = pool.data_len();
+        {
+            let pd = pool.try_borrow_data()?;
+            if &pd[P_ADMIN..P_ADMIN + 32] != admin.key.as_ref() {
+                return Err(E::Unauthorized.into());
+            }
+            if len == POOL_V1_LEN {
+                for (i, o) in [190usize, 198, 206].iter().enumerate() {
+                    carry[i] = rd_u64(&pd, *o);
+                }
+            } else if len == POOL_LEN {
+                for (i, o) in [P_FEES, P_TRADES, P_VOLUME].iter().enumerate() {
+                    carry[i] = rd_u64(&pd, *o);
+                }
+            } else {
+                return Err(E::BadAccount.into());
+            }
+        }
+        if len != POOL_LEN {
+            // migrate: every position on the old layout must be closed
+            {
+                let pd = pool.try_borrow_data()?;
+                if pd[142..190].iter().any(|b| *b != 0) {
+                    return Err(E::BadAccount.into());
+                }
+            }
+            let need = Rent::get()?.minimum_balance(POOL_LEN).saturating_sub(Rent::get()?.minimum_balance(len));
+            invoke(&system_instruction::transfer(admin.key, pool.key, need), &[admin.clone(), pool.clone(), sys.clone()])?;
+            pool.realloc(POOL_LEN, true)?;
+            msg!("qday: pool migrated to {} markets", MARKETS);
+        }
+        let mut pd = pool.try_borrow_mut_data()?;
+        let keep_oi = len == POOL_LEN;
+        if !keep_oi {
+            pd[P_FEEDS..].fill(0);
         }
     } else {
         let rent = Rent::get()?.minimum_balance(POOL_LEN);
@@ -328,13 +369,24 @@ fn init_pool(program_id: &Pubkey, accounts: &[AccountInfo], d: &[u8]) -> Program
     pd[P_BUMP] = bump;
     pd[P_ADMIN..P_ADMIN + 32].copy_from_slice(admin.key.as_ref());
     pd[P_FEE..P_FEE + 12].copy_from_slice(&d[..12]);
-    pd[P_FEEDS..P_FEEDS + 96].copy_from_slice(&d[12..108]);
+    // a listed market can't be delisted or swapped while it has open interest
+    for m in 0..MARKETS {
+        let new_feed = &d[12 + 32 * m..12 + 32 * (m + 1)];
+        let oi = rd_u64(&pd, P_LONG + 8 * m) | rd_u64(&pd, P_SHORT + 8 * m);
+        if oi != 0 && &pd[P_FEEDS + 32 * m..P_FEEDS + 32 * (m + 1)] != new_feed {
+            return Err(E::BadData.into());
+        }
+        pd[P_FEEDS + 32 * m..P_FEEDS + 32 * (m + 1)].copy_from_slice(new_feed);
+    }
+    wr_u64(&mut pd, P_FEES, carry[0]);
+    wr_u64(&mut pd, P_TRADES, carry[1]);
+    wr_u64(&mut pd, P_VOLUME, carry[2]);
     msg!("qday: pool configured");
     Ok(())
 }
 
 /// op 2: open a PQ margin account. data: root0 [32], deposit u64.
-/// The account address is PDA("acct", root0) — derived from the first WOTS public key.
+/// The account address is PDA("acct2", root0) — derived from the first WOTS public key.
 fn open_account(program_id: &Pubkey, accounts: &[AccountInfo], d: &[u8]) -> ProgramResult {
     let it = &mut accounts.iter();
     let payer = next_account_info(it)?;
@@ -345,7 +397,7 @@ fn open_account(program_id: &Pubkey, accounts: &[AccountInfo], d: &[u8]) -> Prog
     }
     let root = &d[..32];
     let deposit = rd_u64(d, 32);
-    let (pda, bump) = Pubkey::find_program_address(&[b"acct", root], program_id);
+    let (pda, bump) = Pubkey::find_program_address(&[ACCT_SEED, root], program_id);
     if acct.key != &pda || acct.owner == program_id {
         return Err(E::BadAccount.into());
     }
@@ -353,7 +405,7 @@ fn open_account(program_id: &Pubkey, accounts: &[AccountInfo], d: &[u8]) -> Prog
     invoke_signed(
         &system_instruction::create_account(payer.key, acct.key, rent + deposit, ACCT_LEN as u64, program_id),
         &[payer.clone(), acct.clone(), sys.clone()],
-        &[&[b"acct", root, &[bump]]],
+        &[&[ACCT_SEED, root, &[bump]]],
     )?;
     let mut ad = acct.try_borrow_mut_data()?;
     ad[0] = ACCT_TAG;
@@ -393,7 +445,7 @@ fn signed(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Program
         (r, rd_u64(&ad, A_NONCE))
     };
     let extra: &[u8] = if op == 4 {
-        accounts.get(5).ok_or(E::BadAccount)?.key.as_ref()
+        accounts.get(2 + MARKETS).ok_or(E::BadAccount)?.key.as_ref()
     } else {
         &[]
     };
@@ -420,9 +472,9 @@ fn signed(program_id: &Pubkey, accounts: &[AccountInfo], data: &[u8]) -> Program
     Ok(())
 }
 
-/// accounts: [acct, pool, oracle0, oracle1, oracle2]
+/// accounts: [acct, pool, oracle x MARKETS]
 fn trade(program_id: &Pubkey, accounts: &[AccountInfo], p: &[u8]) -> ProgramResult {
-    if accounts.len() < 5 {
+    if accounts.len() < 2 + MARKETS {
         return Err(E::BadAccount.into());
     }
     let acct = &accounts[0];
@@ -439,7 +491,7 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], p: &[u8]) -> ProgramResu
     }
     let now = Clock::get()?.unix_timestamp;
     let pos0 = positions(&acct.try_borrow_data()?);
-    let px = prices(&pool, &accounts[2..5], now, &pos0, m)?;
+    let px = prices(&pool, &accounts[2..2 + MARKETS], now, &pos0, m)?;
     let x = px[m];
     if limit > 0 && ((delta > 0 && x > limit) || (delta < 0 && x < limit)) {
         return Err(E::Slippage.into());
@@ -454,7 +506,7 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], p: &[u8]) -> ProgramResu
         new_entry = (old.abs() * entry + delta.abs() * x) / new.abs();
     } else {
         let closing = delta.abs().min(old.abs());
-        realized = old.signum() * closing * (x - entry) / 100_000_000;
+        realized = old.signum() * closing * (x - entry) / PX;
         new_entry = if new == 0 { 0 } else if delta.abs() > old.abs() { x } else { entry };
     }
     let fee = notional(delta, x) * pool.fee_bps / 10_000;
@@ -516,14 +568,14 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], p: &[u8]) -> ProgramResu
     Ok(())
 }
 
-/// accounts: [acct, pool, oracle0, oracle1, oracle2, destination]
+/// accounts: [acct, pool, oracle x MARKETS, destination]
 fn withdraw(program_id: &Pubkey, accounts: &[AccountInfo], p: &[u8]) -> ProgramResult {
-    if accounts.len() < 6 {
+    if accounts.len() < 3 + MARKETS {
         return Err(E::BadAccount.into());
     }
     let acct = &accounts[0];
     let pool = load_pool(program_id, &accounts[1])?;
-    let dest = &accounts[5];
+    let dest = &accounts[2 + MARKETS];
     if !dest.is_writable || dest.key == acct.key {
         return Err(E::BadAccount.into());
     }
@@ -535,7 +587,7 @@ fn withdraw(program_id: &Pubkey, accounts: &[AccountInfo], p: &[u8]) -> ProgramR
     let pos = positions(&acct.try_borrow_data()?);
     if pos.iter().any(|q| q.0 != 0) {
         let now = Clock::get()?.unix_timestamp;
-        let px = prices(&pool, &accounts[2..5], now, &pos, 0)?;
+        let px = prices(&pool, &accounts[2..2 + MARKETS], now, &pos, 0)?;
         let (eq, nt) = health(coll - amt, &pos, &px);
         if eq * pool.max_lev < nt {
             return Err(E::Margin.into());
@@ -546,9 +598,9 @@ fn withdraw(program_id: &Pubkey, accounts: &[AccountInfo], p: &[u8]) -> ProgramR
     Ok(())
 }
 
-/// op 5 (permissionless): accounts [liquidator, acct, pool, oracle0, oracle1, oracle2]
+/// op 5 (permissionless): accounts [liquidator, acct, pool, oracle x MARKETS]
 fn liquidate(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
-    if accounts.len() < 6 {
+    if accounts.len() < 3 + MARKETS {
         return Err(E::BadAccount.into());
     }
     let liquidator = &accounts[0];
@@ -561,7 +613,7 @@ fn liquidate(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     }
     let now = Clock::get()?.unix_timestamp;
     let pos = positions(&acct.try_borrow_data()?);
-    let px = prices(&pool, &accounts[3..6], now, &pos, 0)?;
+    let px = prices(&pool, &accounts[3..3 + MARKETS], now, &pos, 0)?;
     let coll = free_lamports(acct, ACCT_LEN)?;
     let (eq, nt) = health(coll, &pos, &px);
     if nt == 0 || eq * 10_000 >= nt * pool.maint_bps {
