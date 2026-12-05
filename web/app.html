@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>QDAY · Trade</title>
+<meta name="description" content="Trade perpetuals on Solana from a post-quantum vault." />
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2304060a'/%3E%3Cpath d='M19.5 6.6A10 10 0 1 0 25.4 12.5' fill='none' stroke='%23e9f2f6' stroke-width='2.6' stroke-linecap='round'/%3E%3Ccircle cx='23.6' cy='8.4' r='1.9' fill='%23ff6a2b'/%3E%3C/svg%3E" />
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+<link href="https://fonts.googleapis.com/css2?family=Geist:wght@300..700&family=Geist+Mono:wght@400;500&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet" />
+<link rel="stylesheet" href="base.css" />
+<link rel="stylesheet" href="app.css" />
+<script type="importmap">
+{ "imports": {
+  "@solana/web3.js": "https://esm.sh/@solana/web3.js@1.98.4",
+  "@noble/hashes/sha3": "https://esm.sh/@noble/hashes@1.8.0/sha3"
+} }
+</script>
+<script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
+</head>
+<body>
+<div class="grain" aria-hidden="true"></div>
+
+<header class="bar">
+  <a class="brand" href="/" aria-label="QDAY home">
+    <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M19.5 6.6A10 10 0 1 0 25.4 12.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><circle cx="23.6" cy="8.4" r="1.9" fill="var(--ember)"/></svg>
+    <span>QDAY</span>
+  </a>
+  <nav class="views" id="views">
+    <button class="on" data-view="trade">Trade</button>
+    <button data-view="vault">Vault</button>
+    <button data-view="risk">Liquidations</button>
+    <span class="ind" id="viewInd"></span>
+  </nav>
+  <div class="bar-r">
+    <span class="net mono"><i></i>devnet</span>
+    <button class="keychip mono" id="keyChip" title="Your current one-time key">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 1v14M6 1v14M9 1v14M12 1v14" stroke="currentColor" stroke-width="1" opacity=".35"/><path d="M3 15V9M6 15V5M9 15V11M12 15V3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+      key <b id="keyNo">#0</b>
+    </button>
+    <button class="btn sm" id="connect">Connect gas wallet</button>
+  </div>
+</header>
+
+<div class="pending hidden" id="pendingBanner"></div>
+
+<!-- TRADE -->
+<main class="view on" id="view-trade">
+  <section class="mkts" id="markets"></section>
+
+  <div class="term">
+    <section class="pane chartpane">
+      <div class="chead">
+        <div class="ctitle">
+          <h1><em class="serif" id="cSym">SOL</em><span class="dim">-PERP</span></h1>
+          <span class="mono cpx" id="cPx">—</span>
+        </div>
+        <div class="cmeta mono" id="cOracle"></div>
+      </div>
+      <div id="chart"></div>
+    </section>
+
+    <aside class="pane ticket">
+      <div class="side" id="side" role="tablist">
+        <span class="pill" id="sidePill"></span>
+        <button class="on" data-side="1" role="tab">Long</button>
+        <button data-side="-1" role="tab">Short</button>
+      </div>
+
+      <label class="tlabel" for="size">Size</label>
+      <div class="sizebox"><input id="size" class="mono" type="number" min="0" step="1" placeholder="0" inputmode="decimal" /><span class="mono dim">USD</span></div>
+
+      <div class="levrow">
+        <input type="range" id="lev" min="0" max="20" step="0.5" value="0" aria-label="Leverage" />
+        <div class="levscale mono"><span>0×</span><span>5×</span><span>10×</span><span>15×</span><span>20×</span></div>
+      </div>
+
+      <dl class="tdl">
+        <dt>Quantity</dt><dd class="mono" id="tQty">—</dd>
+        <dt>Oracle price</dt><dd class="mono" id="tPx">—</dd>
+        <dt>Worst fill · 1%</dt><dd class="mono" id="tLimit">—</dd>
+        <dt>Fee · 0.10%</dt><dd class="mono" id="tFee">—</dd>
+        <dt>Account leverage</dt><dd class="mono" id="tLev">—</dd>
+        <dt>Liquidation price</dt><dd class="mono" id="tLiq">—</dd>
+      </dl>
+
+      <button class="go" id="submit"><span id="submitTxt">Deposit SOL to start</span></button>
+
+      <div class="keystrip" id="keystrip" title="Last signature: each line is one hash chain">
+        <div class="ks-threads" id="ksThreads"></div>
+        <div class="ks-meta mono"><span id="ksLabel">Winternitz w=256 · 30 chains · 720 B</span><span id="ksCost"></span></div>
+      </div>
+    </aside>
+
+    <section class="pane bottom">
+      <div class="btabs" id="btabs">
+        <button class="on" data-b="pos">Positions <span class="count mono" id="posCount">0</span></button>
+        <button data-b="log">Activity</button>
+      </div>
+      <div class="bview on" id="b-pos">
+        <div class="tablewrap"><table class="tbl" id="posTbl">
+          <thead><tr><th>Market</th><th>Side</th><th>Size</th><th>Entry</th><th>Mark</th><th>PnL</th><th>Liq. price</th><th></th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+        <div class="empty" id="posEmpty"><span class="serif">No open positions.</span> Your first order burns key #0.</div>
+      </div>
+      <div class="bview" id="b-log"><ol class="log" id="log"></ol></div>
+    </section>
+
+    <aside class="pane acct">
+      <div class="acct-bg" aria-hidden="true"><img src="assets/frost-sm.webp" alt="" /></div>
+      <span class="eyebrow">Equity</span>
+      <div class="eq"><span class="serif" id="aEq">$0.00</span><span class="mono" id="aUpnl"></span></div>
+      <div class="health">
+        <div class="hbar"><span id="hFill"></span><i id="hMaint"></i></div>
+        <div class="hlab mono"><span id="health">no positions</span><span class="dim">maint. 2.5%</span></div>
+      </div>
+      <dl class="tdl">
+        <dt>Collateral</dt><dd class="mono" id="aColl">—</dd>
+        <dt>Open notional</dt><dd class="mono" id="aNt">—</dd>
+        <dt>Realized, net fees</dt><dd class="mono" id="aRpnl">—</dd>
+        <dt>One-time key</dt><dd class="mono" id="aKey">—</dd>
+      </dl>
+      <div class="row2">
+        <button class="btn" id="depositBtn">Deposit</button>
+        <button class="btn" id="withdrawBtn">Withdraw</button>
+      </div>
+    </aside>
+
+    <aside class="pane pool">
+      <span class="eyebrow">Liquidity pool</span>
+      <dl class="tdl" id="poolKv"></dl>
+    </aside>
+  </div>
+</main>
+
+<!-- VAULT -->
+<main class="view" id="view-vault">
+  <div class="vault">
+    <section class="vault-l">
+      <span class="eyebrow">Quantum vault</span>
+      <h2 class="vh serif">Owned by hashes, <em>not by a wallet.</em></h2>
+      <p class="glacier">Your margin account is controlled by a chain of Winternitz one-time keys, all derived from a 32-byte seed that stays in this browser. Each order reveals one key and commits to the next.</p>
+      <dl class="vdl">
+        <dt>Account</dt><dd class="mono" id="vAddr">—</dd>
+        <dt>Account ID · root of key #0</dt><dd class="mono" id="vId">—</dd>
+        <dt>Current key</dt><dd class="mono" id="vNonce">—</dd>
+        <dt>Current public root</dt><dd class="mono" id="vRoot">—</dd>
+      </dl>
+      <div class="row2 wrap">
+        <button class="btn" id="revealSeed">Reveal seed</button>
+        <button class="btn" id="exportSeed">Download backup</button>
+        <button class="btn" id="importSeed">Import seed</button>
+        <button class="btn danger" id="newSeed">New vault</button>
+      </div>
+      <pre class="seed mono hidden" id="seedBox"></pre>
+      <p class="warn">Back up the seed. It's the only way into this account: no wallet recovery, no admin key.</p>
+    </section>
+    <section class="vault-r">
+      <span class="eyebrow">Last signature</span>
+      <div class="bigthreads" id="sigViz"></div>
+      <p class="mono dim small" id="sigMeta">No signature yet. Your next order will show up here, chain by chain.</p>
+    </section>
+  </div>
+</main>
+
+<!-- RISK -->
+<main class="view" id="view-risk">
+  <div class="risk">
+    <div class="risk-h">
+      <div>
+        <span class="eyebrow">Liquidations</span>
+        <h2 class="vh serif">Every account, <em>ranked by margin.</em></h2>
+        <p class="glacier">Liquidation is permissionless and needs no signature from the account. When equity drops below maintenance, anyone can close it at the oracle price and keep a 0.5% bonus.</p>
+      </div>
+      <button class="btn" id="scan">Rescan</button>
+    </div>
+    <div class="tablewrap"><table class="tbl" id="riskTbl">
+      <thead><tr><th>Account</th><th>Key</th><th>Collateral</th><th>Notional</th><th>Equity</th><th>Margin</th><th></th></tr></thead>
+      <tbody></tbody>
+    </table></div>
+  </div>
+</main>
+
+<!-- signing sequence -->
+<div class="ceremony" id="ceremony" aria-live="polite">
+  <div class="cer-h"><span class="eyebrow" id="cerTitle">Signing</span><button class="x" id="cerX" aria-label="Dismiss">×</button></div>
+  <ol class="cer-steps mono">
+    <li data-s="sign"><i></i><span>Sign with one-time key <b id="cerKey">#0</b></span><em id="cerSignT"></em></li>
+    <li data-s="send"><i></i><span>Broadcast to Solana</span><em id="cerSendT"></em></li>
+    <li data-s="verify"><i></i><span>Program verifies 30 chains</span><em id="cerCu"></em></li>
+    <li data-s="rotate"><i></i><span>Key burned, rotated to <b id="cerNext">#1</b></span><em></em></li>
+  </ol>
+  <p class="cer-msg" id="cerMsg"></p>
+</div>
+
+<dialog id="dlg"><form method="dialog" class="dlg">
+  <h3 class="serif" id="dlgTitle"></h3>
+  <p class="glacier" id="dlgText"></p>
+  <div class="sizebox"><input id="dlgInput" class="mono" /><span class="mono dim" id="dlgUnit"></span></div>
+  <div class="row2 end"><button class="btn" value="cancel">Cancel</button><button class="btn solid" value="ok" id="dlgOk">Confirm</button></div>
+</form></dialog>
+
+<div class="toast hidden" id="toast"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
