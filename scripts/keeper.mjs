@@ -15,15 +15,26 @@ const sign = (tx) => { if (tx instanceof VersionedTransaction) tx.sign([kp]); el
 const wallet = { publicKey: kp.publicKey, payer: kp, signTransaction: async (t) => sign(t), signAllTransactions: async (ts) => ts.map(sign) };
 const receiver = new PythSolanaReceiver({ connection: conn, wallet });
 // Hermes price updates need a free Pyth API key (HERMES_KEY), sent as a bearer token.
-const hermes = new HermesClient(process.env.HERMES_URL || "https://hermes.pyth.network", process.env.HERMES_KEY ? { headers: { Authorization: `Bearer ${process.env.HERMES_KEY}` } } : {});
+const hermes = new HermesClient(process.env.HERMES_URL || "https://pyth.dourolabs.app/hermes", process.env.HERMES_KEY ? { headers: { Authorization: `Bearer ${process.env.HERMES_KEY}` } } : {});
 const MAX_AGE = Number(process.env.MAX_AGE || 60); // only refresh feeds older than this (s)
 
+const skipped = new Set();
 async function round() {
   const infos = await conn.getMultipleAccountsInfo(Q.ORACLE_KEYS);
   const now = Date.now() / 1000;
-  const due = CONFIG.markets.filter((m, i) => !infos[i] || now - Q.decodePyth(infos[i].data).publishTime > MAX_AGE);
+  const due = CONFIG.markets.filter((m, i) => !skipped.has(m.feed) && !infos[i] || now - Q.decodePyth(infos[i].data).publishTime > MAX_AGE);
   if (!due.length) return console.log(new Date().toISOString(), "all fresh");
-  const upd = await hermes.getLatestPriceUpdates(due.map((m) => "0x" + m.feed), { encoding: "base64" });
+  let upd;
+  for (;;) { // drop feeds the API key isn't entitled to, keep the rest
+    if (!due.length) return console.log(new Date().toISOString(), "no entitled feeds due");
+    try { upd = await hermes.getLatestPriceUpdates(due.map((m) => "0x" + m.feed), { encoding: "base64" }); break; }
+    catch (e) {
+      const id = String(e.message).match(/Not entitled: feed ([0-9a-f]{64})/)?.[1];
+      if (!id) throw e;
+      const i = due.findIndex((m) => m.feed === id); if (i < 0) throw e;
+      if (!skipped.has(id)) console.log("not entitled, skipping", due[i].sym); skipped.add(id); due.splice(i, 1);
+    }
+  }
   const b = receiver.newTransactionBuilder({ closeUpdateAccounts: true });
   await b.addUpdatePriceFeed(upd.binary.data, 0);
   const txs = await b.buildVersionedTransactions({ computeUnitPriceMicroLamports: 1000, tightComputeBudget: true });
