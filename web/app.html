@@ -149,17 +149,20 @@
       <dl class="vdl">
         <dt>Account</dt><dd class="mono" id="vAddr">—</dd>
         <dt>Account ID · root of key #0</dt><dd class="mono" id="vId">—</dd>
+        <dt>Protection</dt><dd class="mono" id="vLock">—</dd>
         <dt>Current key</dt><dd class="mono" id="vNonce">—</dd>
         <dt>Current public root</dt><dd class="mono" id="vRoot">—</dd>
       </dl>
       <div class="row2 wrap">
+        <button class="btn solid" id="lockBtn">Lock vault</button>
+        <button class="btn hidden" id="passBtn">Change passphrase</button>
         <button class="btn" id="revealSeed">Reveal seed</button>
         <button class="btn" id="exportSeed">Download backup</button>
         <button class="btn" id="importSeed">Import seed</button>
         <button class="btn danger" id="newSeed">New vault</button>
       </div>
       <pre class="seed mono hidden" id="seedBox"></pre>
-      <p class="warn">Back up the seed. It's the only way into this account: no wallet recovery, no admin key.</p>
+      <p class="warn">Your seed is stored encrypted with your passphrase and only decrypted in memory to sign. Download the backup and keep your passphrase safe: no wallet recovery, no admin key, no passphrase reset.</p>
     </section>
     <section class="vault-r">
       <span class="eyebrow">Last signature</span>

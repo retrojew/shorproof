@@ -66,17 +66,85 @@ function ask(title, text, value = "", unit = "") {
 }
 const ls = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} } };
 
-// ---------- seed / keyring ----------
-function loadSeed(hexSeed) {
-  S.seed = Q.fromHex(hexSeed); S.kr = Q.keyring(S.seed); ls.set("qday.seed", hexSeed);
+// ---------- seed / keyring (encrypted at rest with a passphrase) ----------
+// The 32-byte seed is stored only as AES-256-GCM ciphertext under a PBKDF2-SHA256 key from the user's
+// passphrase. Symmetric crypto and hashing hold up against quantum attacks (Grover only halves the
+// bits). While locked, the app knows the vault's public address but cannot sign.
+const VAULT = "qday.vault", PLAIN = "qday.seed", KDF_ITER = 600_000;
+const unhex = (h) => Q.fromHex(h);
+async function kdf(pass, salt) {
+  const base = await crypto.subtle.importKey("raw", new TextEncoder().encode(pass), "PBKDF2", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey({ name: "PBKDF2", hash: "SHA-256", salt, iterations: KDF_ITER }, base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+}
+async function sealSeed(seed, pass, kr) {
+  const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await kdf(pass, salt), seed));
+  return { v: 1, kdf: "PBKDF2-SHA256", iter: KDF_ITER, salt: Q.hex(salt), iv: Q.hex(iv), ct: Q.hex(ct), account: kr.address.toBase58(), root0: Q.hex(kr.root0) };
+}
+async function openSeed(v, pass) {
+  try { return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unhex(v.iv) }, await kdf(pass, unhex(v.salt)), unhex(v.ct))); }
+  catch { throw new Error("Wrong passphrase"); }
+}
+function askPass(title, text) {
+  return new Promise((res) => {
+    const inp = $("dlgInput"); inp.type = "password"; inp.autocomplete = "current-password";
+    ask(title, text, "").then((v) => { inp.type = "text"; inp.autocomplete = "off"; res(v); });
+  });
+}
+const savedVault = () => { try { const v = JSON.parse(ls.get(VAULT)); return v?.ct ? v : null; } catch { return null; } };
+/** Ask for a new passphrase (twice) and store the seed encrypted. Returns false if cancelled. */
+async function protect(seed = S.seed, kr = S.kr, why = "") {
+  const p1 = await askPass("Choose a passphrase", `${why}Your vault's keys are stored encrypted with it on this device. At least 8 characters. There is no reset: if you forget it, only your backup file and its passphrase can restore the vault.`);
+  if (p1 == null) return false;
+  if (p1.length < 8) { toast("Use at least 8 characters", true); return protect(seed, kr, why); }
+  const p2 = await askPass("Repeat the passphrase", "Type it once more to confirm.");
+  if (p2 == null) return false;
+  if (p1 !== p2) { toast("The passphrases don't match", true); return protect(seed, kr, why); }
+  ls.set(VAULT, JSON.stringify(await sealSeed(seed, p1, kr)));
+  ls.set(PLAIN, null);
+  S.saved = true; touch(); render();
+  return true;
+}
+/** Make sure the seed is in memory (asks for the passphrase if locked). */
+async function unlock() {
+  if (S.seed) { touch(); return true; }
+  const v = savedVault(); if (!v) return false;
+  const p = await askPass("Unlock your vault", "Enter your passphrase to sign with your next one-time key.");
+  if (p == null) return false;
+  try {
+    const seed = await openSeed(v, p);
+    S.seed = seed; S.kr = Q.keyring(seed); touch(); render();
+    return true;
+  } catch (e) { toast(e.message, true); return false; }
+}
+function lock() {
+  if (!S.saved) return;
+  const v = savedVault();
+  S.seed = null; S.kr = { address: new PublicKey(v.account), root0: unhex(v.root0), locked: true };
+  $("seedBox").classList.add("hidden"); $("seedBox").textContent = "";
+  render();
+}
+let idle = null;
+function touch() { clearTimeout(idle); idle = setTimeout(() => { if (!S.busy) { lock(); toast("Vault locked after 15 minutes idle"); } }, 15 * 60_000); }
+addEventListener("pointerdown", () => S.seed && touch()); addEventListener("keydown", () => S.seed && touch());
+/** A vault must be passphrase-protected before it holds funds. */
+async function ensureSaved(why = "Before you deposit, protect this vault. ") { return S.saved || protect(S.seed, S.kr, why); }
+
+function useKeyring(kr, seed) {
+  S.seed = seed; S.kr = kr;
   S.acct = null; S.acctLamports = 0;
   try { S.lastSig = JSON.parse(ls.get("qday.lastsig." + S.kr.address.toBase58())); } catch { S.lastSig = null; }
   drawSig();
 }
 function initSeed() {
-  let h = ls.get("qday.seed");
-  if (!h || !/^[0-9a-f]{64}$/.test(h)) h = Q.hex(crypto.getRandomValues(new Uint8Array(32)));
-  loadSeed(h);
+  const v = savedVault();
+  if (v) { S.saved = true; useKeyring({ address: new PublicKey(v.account), root0: unhex(v.root0), locked: true }, null); return; }
+  const h = ls.get(PLAIN);
+  if (h && /^[0-9a-f]{64}$/.test(h)) { // vault from before passphrases: still usable, but nag until protected
+    S.saved = false; S.legacy = true; const seed = unhex(h); useKeyring(Q.keyring(seed), seed); return;
+  }
+  // fresh visitor: a new vault lives in memory until it's protected (at the first deposit)
+  S.saved = false; const seed = crypto.getRandomValues(new Uint8Array(32)); useKeyring(Q.keyring(seed), seed);
 }
 
 // ---------- wallet (deposits and withdrawals only; trading gas is paid by the relay) ----------
@@ -193,6 +261,8 @@ async function runSigned(op, args, label) {
   if (!S.acct) return toast("Deposit SOL first to open your vault.", true);
   const p = pending();
   if (p && p.nonce === S.acct.nonce) return toast(`Key #${p.nonce} already signed an order. Resend that one first.`, true);
+  if (!(await ensureSaved("Your vault isn't protected yet. Set a passphrase before signing. "))) return;
+  if (!(await unlock())) return;
   await relayReady;
   if (!S.walletPk && !RELAY) await connect();
   S.busy = true; render();
@@ -308,6 +378,12 @@ function render() {
   $("aRpnl").innerHTML = S.acct ? signedUsd(S.acct.realizedUsd) : "—";
   $("aKey").textContent = S.acct ? `#${S.acct.nonce}` : "#0 · unused";
   $("keyNo").textContent = "#" + (S.acct?.nonce ?? 0);
+  const locked = S.saved && !S.seed;
+  $("keyChip").classList.toggle("locked", locked);
+  $("keyChip").title = locked ? "Vault locked: your passphrase unlocks it when you sign" : !S.saved && S.acct ? "Vault not protected: set a passphrase" : "Your current one-time key";
+  $("lockBtn").textContent = !S.saved ? "Set passphrase" : S.seed ? "Lock vault" : "Unlock vault";
+  $("passBtn").classList.toggle("hidden", !S.saved);
+  $("vLock").textContent = !S.saved ? (S.acct ? "Not protected · set a passphrase" : "Not saved yet · you'll set a passphrase at your first deposit") : S.seed ? "Unlocked · locks after 15 min idle" : "Locked · passphrase needed to sign";
   const maint = maintBps() / 1e4, ratio = h.notional ? h.equity / h.notional : null, scale = 0.2;
   $("hMaint").style.left = (maint / scale) * 100 + "%";
   if (ratio == null) { $("hFill").style.width = "100%"; $("hFill").style.background = "var(--hair2)"; $("health").textContent = "no positions"; }
@@ -563,6 +639,7 @@ $("posTbl").onclick = (e) => {
 $("depositBtn").onclick = async () => {
   const v = await ask(S.acct ? "Deposit SOL" : "Open your vault", S.acct ? "Send SOL collateral from your wallet into your vault. Trading after this is gas-free." : "Creates your margin account at PDA(\"acct3\", root₀) and deposits collateral. Your wallet pays, but never controls the account.", "0.5", "SOL");
   const amt = Math.round(+v * LAMPORTS_PER_SOL); if (!amt || amt < 0) return;
+  if (!(await ensureSaved())) return toast("Set a passphrase to open your vault", true);
   S.busy = true; render();
   try {
     if (!S.walletPk) await connect();
@@ -579,22 +656,41 @@ $("withdrawBtn").onclick = async () => {
   const amt = Math.floor(+v * LAMPORTS_PER_SOL); if (!amt) return;
   runSigned(4, { lamports: amt, dest: S.walletPk }, `Withdraw ${(+v).toFixed(4)} SOL`);
 };
-$("revealSeed").onclick = () => { const b = $("seedBox"); b.textContent = Q.hex(S.seed); b.classList.toggle("hidden"); };
-$("exportSeed").onclick = () => {
-  const blob = new Blob([JSON.stringify({ qday: 2, seed: Q.hex(S.seed), account: S.kr.address.toBase58(), program: CONFIG.programId, cluster: CONFIG.cluster }, null, 2)], { type: "application/json" });
+$("revealSeed").onclick = async () => {
+  const b = $("seedBox"); if (!b.classList.contains("hidden")) { b.classList.add("hidden"); b.textContent = ""; return; }
+  if (!(await unlock())) return; b.textContent = Q.hex(S.seed); b.classList.remove("hidden");
+};
+$("lockBtn").onclick = async () => { if (S.seed && S.saved) { lock(); toast("Vault locked"); } else if (!S.saved) protect(); else unlock(); };
+$("passBtn").onclick = async () => { if (!(await unlock())) return; if (await protect(S.seed, S.kr)) toast("Passphrase changed"); };
+$("exportSeed").onclick = async () => {
+  if (!(await ensureSaved())) return;
+  // the backup is the encrypted vault: useless without the passphrase
+  const blob = new Blob([JSON.stringify({ shorproof: 1, ...savedVault(), program: CONFIG.programId, cluster: CONFIG.cluster }, null, 2)], { type: "application/json" });
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `shorproof-vault-${short(S.kr.address.toBase58())}.json`; a.click();
 };
 $("importSeed").onclick = async () => {
-  const v = await ask("Import seed", "Paste a 64-character hex seed. This replaces the vault in this browser, so back up the current one first.", "");
-  if (!v) return; if (!/^[0-9a-fA-F]{64}$/.test(v)) return toast("A seed is 64 hex characters", true);
-  loadSeed(v.toLowerCase()); refresh(); toast("Vault imported");
+  const v = await ask("Import a vault", "Paste the contents of a backup file, or a 64-character hex seed. This replaces the vault in this browser, so back up the current one first.", "");
+  if (!v) return;
+  let seed;
+  try {
+    const j = JSON.parse(v);
+    if (j?.ct) { const p = await askPass("Backup passphrase", "Enter the passphrase this backup was saved with."); if (p == null) return; seed = await openSeed(j, p); }
+    else if (j?.seed) seed = unhex(j.seed);
+  } catch (e) { if (e.message === "Wrong passphrase") return toast(e.message, true); }
+  if (!seed && /^[0-9a-fA-F]{64}$/.test(v)) seed = unhex(v.toLowerCase());
+  if (!seed) return toast("That's not a backup file or a 64-character seed", true);
+  const kr = Q.keyring(seed);
+  if (!(await protect(seed, kr, "Protect the imported vault on this device. "))) return;
+  useKeyring(kr, seed); refresh(); toast("Vault imported");
 };
 $("newSeed").onclick = async () => {
   if (S.acct && S.acctLamports > S.rent) {
     const v = await ask("Replace this vault?", "This vault still holds funds. Download its backup first, or they're gone for good. Type REPLACE to continue.", "");
     if (v !== "REPLACE") return;
   }
-  loadSeed(Q.hex(crypto.getRandomValues(new Uint8Array(32)))); refresh(); toast("New vault created");
+  const seed = crypto.getRandomValues(new Uint8Array(32)), kr = Q.keyring(seed);
+  if (S.saved && !(await protect(seed, kr, "Protect your new vault. "))) return;
+  useKeyring(kr, seed); refresh(); toast("New vault created");
 };
 $("scan").onclick = scan;
 $("riskTbl").onclick = async (e) => {
@@ -610,6 +706,7 @@ $("riskTbl").onclick = async (e) => {
 
 // ---------- boot ----------
 initSeed();
+if (S.legacy) setTimeout(() => protect(S.seed, S.kr, "Vaults are now encrypted on your device. Set a passphrase to protect this one. "), 1200);
 const qm = MK.findIndex((m) => m.sym === new URLSearchParams(location.search).get("m"));
 if (qm >= 0) S.m = qm;
 render();
