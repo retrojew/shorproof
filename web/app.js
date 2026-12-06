@@ -42,6 +42,14 @@ function status(i) {
 }
 /** Markets the Pyth key can price. The rest stay listed on-chain but hidden until access widens. */
 const shown = () => MK.filter((m) => status(m.i) !== "nofeed");
+/** USD the pool still lets this market go further in `side` (net open interest ≤ skew% of free pool value). */
+function capLeft(i, side) {
+  const mk = S.mkts[i], px = S.prices[i], sol = S.prices[0];
+  if (!mk || !px || !sol || !S.poolLamports) return Infinity;
+  const cap = ((S.poolLamports - S.poolRent) / LAMPORTS_PER_SOL) * sol * mk.skewBps / 1e4 * 0.98;
+  const dir = side * (MK[i].invert ? -1 : 1), net = (mk.long - mk.short) * px;
+  return Math.max(0, dir * net < 0 ? Math.abs(net) + cap : cap - Math.abs(net));
+}
 const STATUS = { live: "Live", closed: "Closed", nofeed: "No feed access", loading: "…" };
 /** Side as the trader sees it: long USD/JPY = short the yen base. */
 const viewSide = (m, qty) => (m.invert ? -Math.sign(qty) : Math.sign(qty));
@@ -325,7 +333,7 @@ async function runSigned(op, args, label) {
     document.querySelectorAll(".cer-steps li.active").forEach((li) => (li.className = "fail"));
     cer.msg(m); cer.close(7000);
     toast(m, true); log(`<span class="down">${esc(m)}</span>`);
-  } finally { S.busy = false; await refresh(); }
+  } finally { S.busy = false; await refresh(); refreshMarkets().catch(() => {}); }
 }
 
 async function submitPending() {
@@ -465,11 +473,14 @@ function render() {
   document.querySelectorAll("#side button").forEach((b) => b.classList.toggle("on", +b.dataset.side === S.side));
   const sb = $("submit");
   const full = pos.length >= Q.SLOTS && !pos.some((p) => p.m === S.m);
-  sb.disabled = S.busy || (S.acct && (!size || st !== "live" || full));
+  const room = capLeft(S.m, S.side), over = size > room;
+  $("tMax").textContent = isFinite(room) ? fmtUsd(Math.floor(room), 0) : "—";
+  $("tMax").classList.toggle("down", over);
+  sb.disabled = S.busy || (S.acct && (!size || st !== "live" || full || over));
   sb.className = "go " + (S.busy ? "busy " : "") + (!S.acct ? "idle" : S.side > 0 ? "" : "short");
   $("submitTxt").textContent = S.busy ? "Signing & settling…" : !S.acct ? "Open a vault to start"
     : st === "nofeed" ? `${m.sym}: waiting for Pyth feed access` : st === "closed" ? `${m.sym} market is closed` : st === "loading" ? "Loading prices…"
-    : full ? "8 positions max: close one first" : `${S.side > 0 ? "Long" : "Short"} ${m.sym} · sign with key #${S.acct.nonce}`;
+    : full ? "8 positions max: close one first" : over ? `Max ${fmtUsd(Math.floor(room), 0)} ${S.side > 0 ? "long" : "short"} on ${m.sym} right now` : `${S.side > 0 ? "Long" : "Short"} ${m.sym} · sign with key #${S.acct.nonce}`;
 
   // positions
   const rows = pos.map((p) => {
@@ -666,6 +677,7 @@ $("submit").onclick = () => {
   if (!S.acct) return $("depositBtn").click();
   const m = MK[S.m], px = S.prices[S.m], size = +$("size").value;
   if (!px || !size) return;
+  if (size > capLeft(S.m, S.side)) return toast(`The pool can take at most ${fmtUsd(Math.floor(capLeft(S.m, S.side)), 0)} more ${S.side > 0 ? "long" : "short"} on ${m.sym} right now`, true);
   const qty = (size / px) * S.side * (m.invert ? -1 : 1);
   runSigned(3, { market: S.m, qty, limitPx: px * (1 + 0.01 * Math.sign(qty)) }, `${S.side > 0 ? "Long" : "Short"} ${fmtUsd(size, 0)} ${m.sym}`);
 };
