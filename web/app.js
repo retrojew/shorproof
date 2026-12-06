@@ -77,7 +77,7 @@ function initSeed() {
   loadSeed(h);
 }
 
-// ---------- wallet (gas payer only) ----------
+// ---------- wallet (deposits and withdrawals only; trading gas is paid by the relay) ----------
 const provider = () => window.phantom?.solana || window.solflare || window.backpack?.solana || (window.solana?.connect ? window.solana : null);
 async function connect() {
   const p = provider();
@@ -91,13 +91,13 @@ async function connect() {
     S.walletPk = S.burner.publicKey;
     const bal = await conn.getBalance(S.walletPk);
     if (bal < 0.05 * LAMPORTS_PER_SOL) {
-      toast("No wallet extension found. Using a browser gas key and requesting a devnet airdrop…");
+      toast("No wallet extension found. Using a browser wallet and requesting devnet SOL to deposit…");
       try { await conn.confirmTransaction(await conn.requestAirdrop(S.walletPk, LAMPORTS_PER_SOL)); }
       catch { toast(`Airdrop rate-limited. Fund ${short(S.walletPk.toBase58())} at faucet.solana.com`, true); }
     }
   }
   $("connect").textContent = short(S.walletPk.toBase58());
-  log(`Gas wallet <a href="${EXPL(S.walletPk.toBase58(), "address")}" target="_blank">${short(S.walletPk.toBase58())}</a> connected. It pays fees and can't move funds.`);
+  log(`Wallet <a href="${EXPL(S.walletPk.toBase58(), "address")}" target="_blank">${short(S.walletPk.toBase58())}</a> connected. It deposits collateral and receives withdrawals; it can't touch your vault.`);
   render();
 }
 async function signAll(txs) {
@@ -559,7 +559,7 @@ $("posTbl").onclick = (e) => {
   runSigned(3, { market: +i, qty: -p.qty, limitPx: px * (1 + 0.01 * Math.sign(-p.qty)) }, `Close ${MK[+i].sym}`);
 };
 $("depositBtn").onclick = async () => {
-  const v = await ask(S.acct ? "Deposit SOL" : "Open your vault", S.acct ? "Send SOL collateral from your gas wallet into your vault." : "Creates your margin account at PDA(\"acct3\", root₀) and deposits collateral. Your wallet pays, but never controls the account.", "0.5", "SOL");
+  const v = await ask(S.acct ? "Deposit SOL" : "Open your vault", S.acct ? "Send SOL collateral from your wallet into your vault. Trading after this is gas-free." : "Creates your margin account at PDA(\"acct3\", root₀) and deposits collateral. Your wallet pays, but never controls the account.", "0.5", "SOL");
   const amt = Math.round(+v * LAMPORTS_PER_SOL); if (!amt || amt < 0) return;
   S.busy = true; render();
   try {
@@ -601,7 +601,7 @@ $("riskTbl").onclick = async (e) => {
     if (!S.walletPk) await connect();
     const a = S.scan.get(k), idxs = Q.neededMarkets(a.positions);
     await sendPriced(idxs, [Q.computeIx(400_000), Q.ixLiquidate(S.walletPk, new PublicKey(k), idxs)], "Liquidate");
-    toast("Liquidated. The bonus went to your gas wallet.");
+    toast("Liquidated. The bonus went to your wallet.");
   } catch (err) { toast(parseErr(err), true); }
   scan(); refresh();
 };

@@ -3,7 +3,7 @@
 **Perpetual futures where your margin account is owned by a hash-based Winternitz key, not ed25519.**
 The program verifies every order's one-time signature itself, using the `sol_keccak256` syscall. A quantum computer that breaks ed25519 still can't move your collateral or positions, because ed25519 only pays gas.
 
-Live: https://qday-perps.vercel.app (landing) · https://qday-perps.vercel.app/app (trade, devnet) · Code: https://github.com/retrojew/qday · Program: [`BtR8pVsozjXtoWL7h9WxCTDWKAtWUViK89jhrdksu6Hi`](https://explorer.solana.com/address/BtR8pVsozjXtoWL7h9WxCTDWKAtWUViK89jhrdksu6Hi?cluster=devnet)
+Live: https://www.shorproof.net (landing) · https://www.shorproof.net/app (trade, devnet) · Code: https://github.com/retrojew/qday · Program: [`BtR8pVsozjXtoWL7h9WxCTDWKAtWUViK89jhrdksu6Hi`](https://explorer.solana.com/address/BtR8pVsozjXtoWL7h9WxCTDWKAtWUViK89jhrdksu6Hi?cluster=devnet)
 
 ## Why
 
