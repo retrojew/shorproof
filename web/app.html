@@ -157,13 +157,13 @@
       <div class="row2 wrap">
         <button class="btn solid" id="lockBtn">Lock vault</button>
         <button class="btn hidden" id="passBtn">Change passphrase</button>
-        <button class="btn" id="revealSeed">Reveal seed</button>
+        <button class="btn" id="revealSeed">Show 24 words</button>
         <button class="btn" id="exportSeed">Download backup</button>
-        <button class="btn" id="importSeed">Import seed</button>
+        <button class="btn" id="importSeed">Restore vault</button>
         <button class="btn danger" id="newSeed">New vault</button>
       </div>
-      <pre class="seed mono hidden" id="seedBox"></pre>
-      <p class="warn">Your seed is stored encrypted with your passphrase and only decrypted in memory to sign. Download the backup and keep your passphrase safe: no wallet recovery, no admin key, no passphrase reset.</p>
+      <ol class="words seed mono hidden" id="seedBox"></ol>
+      <p class="warn">Your 24 words are your vault: they restore it in any browser, on any device. Keep them on paper, never online. On this device the seed stays encrypted with your passphrase and is only decrypted in memory to sign. No admin key, no reset.</p>
     </section>
     <section class="vault-r">
       <span class="eyebrow">Last signature</span>
@@ -217,7 +217,8 @@
 <dialog id="dlg"><form method="dialog" class="dlg">
   <h3 class="serif" id="dlgTitle"></h3>
   <p class="glacier" id="dlgText"></p>
-  <div class="sizebox"><input id="dlgInput" class="mono" /><span class="mono dim" id="dlgUnit"></span></div>
+  <ol class="words mono hidden" id="dlgWords"></ol>
+  <div class="sizebox" id="dlgBox"><input id="dlgInput" class="mono" /><span class="mono dim" id="dlgUnit"></span></div>
   <div class="meter hidden" id="dlgMeter"><b><i></i></b><span></span></div>
   <div class="row2 end"><button class="btn" value="cancel">Cancel</button><button class="btn solid" value="ok" id="dlgOk">Confirm</button></div>
 </form></dialog>

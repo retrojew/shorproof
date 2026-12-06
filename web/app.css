@@ -264,3 +264,11 @@ dialog.picker[open] { display: flex; animation: pkin .35s var(--ease); }
 .meter.good i { background: #e8c66a; }
 .meter.strong i { background: var(--long); } .meter.strong span { color: var(--long); }
 button:disabled.solid { opacity: .45; cursor: not-allowed; }
+
+/* 24-word recovery phrase */
+.words { list-style: none; margin: 0; padding: 14px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px 14px; counter-reset: w;
+  border: 1px dashed rgba(255,106,43,.5); border-radius: 6px; background: rgba(255,106,43,.04); font-size: 14px; color: #ffd9c7; user-select: text; }
+.words li { counter-increment: w; white-space: nowrap; }
+.words li::before { content: counter(w) "."; display: inline-block; width: 2.2em; color: var(--dim); font-size: 11px; }
+.words.seed { margin-top: 18px; word-break: normal; white-space: normal; }
+@media (max-width: 560px) { .words { grid-template-columns: repeat(3, 1fr); font-size: 13px; } }

@@ -3,6 +3,7 @@ import { CONFIG } from "./config.js";
 import * as Q from "./client.js";
 import { digits, verifyCost, MSG_DIGITS } from "./wots.js";
 import { tween } from "./fx.js";
+import { seedToWords, wordsToSeed, looksLikeWords } from "./mnemonic.js";
 
 const $ = (id) => document.getElementById(id);
 const conn = new Connection(CONFIG.rpc, "confirmed");
@@ -137,15 +138,42 @@ function askPass(title, text, meter = false) {
     if (meter) upd();
   });
 }
+// ---------- 24-word recovery phrase ----------
+function fillWords(el, words) { el.replaceChildren(...words.map((w) => { const li = document.createElement("li"); li.textContent = w; return li; })); }
+/** Show the 24 words in the dialog (no input). Resolves true on "I wrote them down". */
+function showWords(words, title, text, okText) {
+  const box = $("dlgBox"), list = $("dlgWords"), ok = $("dlgOk"), old = ok.textContent;
+  box.classList.add("hidden"); fillWords(list, words); list.classList.remove("hidden"); ok.textContent = okText;
+  return ask(title, text, "x").then((v) => { box.classList.remove("hidden"); list.classList.add("hidden"); list.replaceChildren(); ok.textContent = old; return v != null; });
+}
+/** New vault: the user writes the 24 words down and proves it on three of them. */
+async function backupWords(seed) {
+  const words = await seedToWords(seed);
+  for (;;) {
+    const seen = await showWords(words, "Write down your 24 words",
+      "These words are your vault. They restore it in any browser, on any device. Write them on paper, in order. Never screenshot, paste or share them: anyone with these words controls your funds.",
+      "I wrote them down");
+    if (!seen) return false;
+    const picks = [...crypto.getRandomValues(new Uint8Array(3))].map((r, i) => (r % 8) + i * 8);   // one from each third
+    let good = true;
+    for (const i of picks) {
+      const v = await ask(`Word #${i + 1}?`, "Check your paper: type that word.", "");
+      if (v == null) return false;
+      if (v.trim().toLowerCase() !== words[i]) { good = false; toast(`Word #${i + 1} doesn't match. Have another look.`, true); break; }
+    }
+    if (good) return true;
+  }
+}
 const savedVault = () => { try { const v = JSON.parse(ls.get(VAULT)); return v?.ct ? v : null; } catch { return null; } };
 /** Ask for a new passphrase (twice) and store the seed encrypted. Returns false if cancelled. */
-async function protect(seed = S.seed, kr = S.kr, why = "") {
-  const p1 = await askPass("Choose a passphrase", `${why}Your vault's keys are stored encrypted with it on this device. Use 12+ characters, ideally 4 or more random words. There is no reset: if you forget it, only your backup file and its passphrase can restore the vault.`, true);
+async function protect(seed = S.seed, kr = S.kr, why = "", words = true) {
+  if (words && !(await backupWords(seed))) return false;
+  const p1 = await askPass("Choose a passphrase", `${why}It locks your vault's keys on this device, so you don't type 24 words every time. Use 12+ characters, ideally 4 or more random words. Forgot it? Restore from your 24 words.`, true);
   if (p1 == null) return false;
-  if (!passStrength(p1).ok) { toast("Choose a stronger passphrase", true); return protect(seed, kr, why); }
+  if (!passStrength(p1).ok) { toast("Choose a stronger passphrase", true); return protect(seed, kr, why, false); }
   const p2 = await askPass("Repeat the passphrase", "Type it once more to confirm.");
   if (p2 == null) return false;
-  if (p1 !== p2) { toast("The passphrases don't match", true); return protect(seed, kr, why); }
+  if (p1 !== p2) { toast("The passphrases don't match", true); return protect(seed, kr, why, false); }
   ls.set(VAULT, JSON.stringify(await sealSeed(seed, p1, kr)));
   ls.set(PLAIN, null);
   S.saved = true; touch(); render();
@@ -167,7 +195,7 @@ function lock() {
   if (!S.saved) return;
   const v = savedVault();
   S.seed = null; S.kr = { address: new PublicKey(v.account), root0: unhex(v.root0), locked: true };
-  $("seedBox").classList.add("hidden"); $("seedBox").textContent = "";
+  $("seedBox").classList.add("hidden"); $("seedBox").replaceChildren();
   render();
 }
 let idle = null;
@@ -714,11 +742,11 @@ $("withdrawBtn").onclick = async () => {
   runSigned(4, { lamports: amt, dest: S.walletPk }, `Withdraw ${(+v).toFixed(4)} SOL`);
 };
 $("revealSeed").onclick = async () => {
-  const b = $("seedBox"); if (!b.classList.contains("hidden")) { b.classList.add("hidden"); b.textContent = ""; return; }
-  if (!(await unlock())) return; b.textContent = Q.hex(S.seed); b.classList.remove("hidden");
+  const b = $("seedBox"); if (!b.classList.contains("hidden")) { b.classList.add("hidden"); b.replaceChildren(); return; }
+  if (!(await unlock())) return; fillWords(b, await seedToWords(S.seed)); b.classList.remove("hidden");
 };
 $("lockBtn").onclick = async () => { if (S.busy) return toast("Wait for the current order to settle", true); if (S.seed && S.saved) { lock(); toast("Vault locked"); } else if (!S.saved) protect(); else unlock(); };
-$("passBtn").onclick = async () => { if (!(await unlock())) return; if (await protect(S.seed, S.kr)) toast("Passphrase changed"); };
+$("passBtn").onclick = async () => { if (!(await unlock())) return; if (await protect(S.seed, S.kr, "", false)) toast("Passphrase changed"); };
 $("exportSeed").onclick = async () => {
   if (!(await ensureSaved())) return;
   // the backup is the encrypted vault: useless without the passphrase
@@ -726,23 +754,24 @@ $("exportSeed").onclick = async () => {
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `shorproof-vault-${short(S.kr.address.toBase58())}.json`; a.click();
 };
 $("importSeed").onclick = async () => { if (S.busy) return;
-  const v = await ask("Import a vault", "Paste the contents of a backup file, or a 64-character hex seed. This replaces the vault in this browser, so back up the current one first.", "");
+  const v = await ask("Restore your vault", "Type or paste your 24 words, in order. A backup file or a 64-character hex seed also works. This replaces the vault in this browser.", "");
   if (!v) return;
   let seed;
-  try {
+  if (looksLikeWords(v)) { try { seed = await wordsToSeed(v); } catch (e) { return toast(e.message, true); } }
+  if (!seed) try {
     const j = JSON.parse(v);
     if (j?.ct) { const p = await askPass("Backup passphrase", "Enter the passphrase this backup was saved with."); if (p == null) return; seed = await openSeed(j, p); }
     else if (j?.seed) seed = unhex(j.seed);
   } catch (e) { if (e.message === "Wrong passphrase") return toast(e.message, true); }
   if (!seed && /^[0-9a-fA-F]{64}$/.test(v)) seed = unhex(v.toLowerCase());
-  if (!seed) return toast("That's not a backup file or a 64-character seed", true);
+  if (!seed) return toast("That's not 24 words, a backup file or a 64-character seed", true);
   const kr = Q.keyring(seed);
-  if (!(await protect(seed, kr, "Protect the imported vault on this device. "))) return;
-  useKeyring(kr, seed); refresh(); toast("Vault imported");
+  if (!(await protect(seed, kr, "Protect the restored vault on this device. ", false))) return;
+  useKeyring(kr, seed); refresh(); toast("Vault restored");
 };
 $("newSeed").onclick = async () => { if (S.busy) return;
   if (S.acct && S.acctLamports > S.rent) {
-    const v = await ask("Replace this vault?", "This vault still holds funds. Download its backup first, or they're gone for good. Type REPLACE to continue.", "");
+    const v = await ask("Replace this vault?", "This vault still holds funds. Make sure you have its 24 words, or they're gone for good. Type REPLACE to continue.", "");
     if (v !== "REPLACE") return;
   }
   const seed = crypto.getRandomValues(new Uint8Array(32)), kr = Q.keyring(seed);
