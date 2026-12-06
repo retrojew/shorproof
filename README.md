@@ -45,6 +45,8 @@ On Solana your address *is* your ed25519 public key. Shor's algorithm turns a pu
 - Orders need prices under 30 s old, and markets whose session is closed (FX, metals and stocks at the weekend) refuse new trades.
 - The Pyth Pro key stays server-side in a Vercel edge function (`web/api/prices.js`, env `PYTH_PRO_KEY`).
 
+**Gas-free trading.** QDAY pays network fees through a relay (`web/api/relay.js`, env `RELAYER_KEY`), so trading, closing and withdrawing need no wallet, only hash keys. The relay key is only the fee payer and can't change an order: the WOTS signature covers market, size, limit and withdrawal address. It only relays QDAY price posts and WOTS-signed ops, never lets an instruction touch its own account, caps priority fees, simulates every transaction first (a failing one costs nothing) and rate-limits per IP. A trade costs the relay about 0.000015 SOL. Users still need SOL to deposit collateral.
+
 **Risk**
 - Cross-margin with SOL collateral. Initial margin uses each market's own leverage cap; 2.5% maintenance, 0.10% fee. A signed limit price guards slippage.
 - A pool is counterparty to every trade (Jupiter-Perps style). Net open interest per market is capped at a per-tier share of the pool.

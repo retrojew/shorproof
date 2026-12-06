@@ -139,6 +139,26 @@ async function sendPriced(idxs, ixs, label, onSent) {
   if (res.value.err) throw new Error("Transaction failed: " + JSON.stringify(res.value.err));
   return result(sig);
 }
+/** Gasless path: QDAY's relay pays the fees for WOTS-signed ops (the hash signature is the only authority). */
+let RELAY = null;
+const relayReady = fetch("/api/relay").then((r) => r.json()).then((j) => { if (j.enabled) RELAY = new PublicKey(j.payer); }).catch(() => {});
+async function relay(txs) {
+  const r = await fetch("/api/relay", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ txs: txs.map((t) => Q.b64(t.serialize())) }) });
+  const j = await r.json();
+  if (!r.ok) throw new Error(j.error || "relay error " + r.status);
+  return j.sigs;
+}
+async function sendRelayed(idxs, ixs, label, onSent) {
+  const alt = await Q.lookupTable(conn);
+  let txs;
+  if (idxs.length) { const p = await Q.pricedTxs(conn, RELAY, idxs, ixs); txs = [p.post, p.action]; }
+  else txs = [(await Q.buildTx(conn, RELAY, ixs, alt)).tx];
+  onSent?.();
+  const sigs = await relay(txs), sig = sigs.at(-1);
+  log(`${esc(label)}: ${idxs.length ? "Pyth prices posted, order " : ""}sent gas-free via the QDAY relay <a href="${EXPL(sig)}" target="_blank">${short(sig)}</a>`);
+  return result(sig);
+}
+
 function parseErr(e) {
   const s = String(e?.message || e);
   const m = s.match(/custom program error: 0x([0-9a-f]+)/i) || s.match(/"Custom":(\d+)/);
@@ -171,12 +191,13 @@ async function runSigned(op, args, label) {
   if (!S.acct) return toast("Deposit SOL first to open your vault.", true);
   const p = pending();
   if (p && p.nonce === S.acct.nonce) return toast(`Key #${p.nonce} already signed an order. Resend that one first.`, true);
-  if (!S.walletPk) await connect();
+  await relayReady;
+  if (!S.walletPk && !RELAY) await connect();
   S.busy = true; render();
   const nonce = S.acct.nonce;
   cer.open(label, nonce); cer.step("sign", "active");
   try {
-    await new Promise((r) => requestAnimationFrame(() => setTimeout(r, 30)));
+    await new Promise((r) => { requestAnimationFrame(() => setTimeout(r, 30)); setTimeout(r, 150); }); // let the dialog paint; rAF stalls in hidden tabs
     const t0 = performance.now();
     const held = S.acct.positions;
     const markets = op === 3 ? Q.neededMarkets(held, args.market) : held.length ? Q.neededMarkets(held) : [];
@@ -201,7 +222,8 @@ async function submitPending() {
   const p = pending(); if (!p) return;
   cer.step("send", "active");
   const ix = Q.ixFromJson(p.ix);
-  const r = await sendPriced(Q.ixMarkets(ix), [Q.computeIx(), ix], p.label, () => { cer.step("send", "done"); cer.step("verify", "active"); });
+  await relayReady;
+  const r = await (RELAY ? sendRelayed : sendPriced)(Q.ixMarkets(ix), [Q.computeIx(), ix], p.label, () => { cer.step("send", "done"); cer.step("verify", "active"); });
   ls.set(pendingKey(), null);
   cer.step("verify", "done", r.cu ? (r.cu / 1000).toFixed(0) + "k CU" : "");
   cer.step("rotate", "done");

@@ -17,6 +17,7 @@ export const QTY = 1e6, PX = 1e12, USD = 1e6;
 const enc = new TextEncoder();
 const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 export const fromHex = (h) => Uint8Array.from(h.match(/../g).map((x) => parseInt(x, 16)));
+export const b64 = (b) => { let s = ""; for (const x of b) s += String.fromCharCode(x); return btoa(s); };
 export { hex };
 
 function le(n, bytes, signed = false) {
