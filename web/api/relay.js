@@ -7,6 +7,7 @@
 //   POST /api/relay { txs: [base64, ...] }  (1 action tx, or [price post, action])
 //        → { sigs: [...] }
 import { createPrivateKey, sign } from "node:crypto";
+import { rootFromSig, messageDigest, SIG_LEN } from "../wots.js";
 
 export const config = { maxDuration: 30 };
 
@@ -15,7 +16,6 @@ const QDAY = "BtR8pVsozjXtoWL7h9WxCTDWKAtWUViK89jhrdksu6Hi";
 const ALT = "Bizv2qVgTqh1g88GsxT1U1ZJfNcJgknqYC1hfEzksaA2";
 const COMPUTE = "ComputeBudget111111111111111111111111111111";
 const ED25519 = "Ed25519SigVerify111111111111111111111111111";
-const MAX_CU_PRICE = 50_000n; // micro-lamports per CU
 const PER_MIN = 20; // relays per IP per minute (per instance; best effort)
 
 // ---------- base58 ----------
@@ -48,44 +48,74 @@ function parse(buf) {
   const msgStart = o;
   if (u8() !== 0x80) throw new Error("only v0 transactions");
   const header = [u8(), u8(), u8()];
-  const keys = Array.from({ length: sv() }, () => b58(take(32)));
+  const raw = Array.from({ length: sv() }, () => Uint8Array.from(take(32)));
+  const keys = raw.map(b58);
   take(32); // blockhash
   const ixs = Array.from({ length: sv() }, () => ({ prog: u8(), accts: Array.from(take(sv())), data: Buffer.from(take(sv())) }));
   const luts = Array.from({ length: sv() }, () => ({ key: b58(take(32)), w: take(sv()), r: take(sv()) }));
   if (o !== buf.length) throw new Error("trailing bytes");
-  return { nSig, sigStart, msg: buf.subarray(msgStart), header, keys, ixs, luts };
+  return { nSig, sigStart, msg: buf.subarray(msgStart), header, keys, raw, ixs, luts };
 }
 
-/** Throws unless the tx is something the relay is willing to pay for. Returns "post" | "wots". */
+/** Throws unless the tx is something the relay is willing to pay for. Returns { kind: "post" | "wots", ix }. */
+const BODY_LEN = { 3: 1 + 18 + 32, 4: 1 + 8 + 32, 6: 1 + 32 };
 function vet(t, payer) {
   if (t.nSig !== 1 || t.header[0] !== 1 || t.keys[0] !== payer) throw new Error("the relay must be the only signer");
   if (t.luts.some((l) => l.key !== ALT)) throw new Error("unknown lookup table");
-  let kind = null;
+  if (t.ixs.length > 4) throw new Error("too many instructions");
+  let kind = null, wots = null, ed = 0;
   for (const ix of t.ixs) {
     const prog = t.keys[ix.prog];
     if (ix.accts.includes(0)) throw new Error("instruction touches the fee payer");
     if (prog === COMPUTE) {
-      if (ix.data[0] === 2) continue; // SetComputeUnitLimit
-      if (ix.data[0] === 3 && ix.data.length === 9 && ix.data.readBigUInt64LE(1) <= MAX_CU_PRICE) continue;
+      if (ix.data[0] === 2 && ix.data.length === 5) continue; // SetComputeUnitLimit only: no priority fee on the relay's dime
       throw new Error("compute budget instruction not allowed");
     }
-    if (prog === ED25519) continue; // precompile; only meaningful to post_prices
+    if (prog === ED25519) { // one Pyth signature per price post (each precompile signature costs a fee)
+      if (++ed > 1 || ix.data[0] !== 1) throw new Error("one ed25519 signature per tx");
+      continue;
+    }
     if (prog !== QDAY) throw new Error("only QDAY instructions are relayed");
     const op = ix.data[0];
-    if (op === 7) kind ||= "post";
-    else if (op === 3 || op === 4 || op === 6) { if (kind === "wots") throw new Error("one signed op per tx"); kind = "wots"; }
-    else throw new Error(`op ${op} isn't relayed`);
+    if (op === 7) { if (kind) throw new Error("one op per tx"); kind = "post"; }
+    else if (BODY_LEN[op]) {
+      if (kind) throw new Error("one op per tx");
+      if (ix.data.length !== BODY_LEN[op] + SIG_LEN) throw new Error("bad signed op length");
+      kind = "wots"; wots = ix;
+    } else throw new Error(`op ${op} isn't relayed`);
   }
   if (!kind) throw new Error("nothing to relay");
-  return kind;
+  if (ed && kind !== "post") throw new Error("ed25519 only with a price post");
+  return { kind, ix: wots };
+}
+
+/**
+ * Check the WOTS signature off-chain against the vault's current on-chain key before paying
+ * anything, so only real vault owners can spend the relay's SOL.
+ */
+async function verifyWots(t, ix) {
+  const ai = ix.accts[0], di = ix.accts[2];
+  if (ai >= t.keys.length || (ix.data[0] === 4 && (di == null || di >= t.keys.length))) throw new Error("vault must be a static account");
+  const acc = (await rpc("getAccountInfo", [t.keys[ai], { encoding: "base64", commitment: "confirmed" }])).value;
+  if (!acc || acc.owner !== QDAY) throw new Error("not a shorproof vault");
+  const d = Buffer.from(acc.data[0], "base64");
+  if (d.length !== 226 || d[0] !== 11) throw new Error("not a shorproof vault");
+  const root = d.subarray(34, 66), nonce = d.readBigUInt64LE(66);
+  const body = ix.data.subarray(0, ix.data.length - SIG_LEN), sig = ix.data.subarray(ix.data.length - SIG_LEN);
+  const extra = ix.data[0] === 4 ? t.raw[di] : new Uint8Array();
+  const msg = messageDigest(t.raw[ix.prog], t.raw[ai], nonce, body, extra);
+  if (!Buffer.from(rootFromSig(msg, sig)).equals(root)) throw new Error("signature doesn't match the vault's current key");
 }
 
 // ---------- RPC ----------
 async function rpc(method, params) {
-  const r = await fetch(RPC, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
-  const j = await r.json();
-  if (j.error) throw new Error(j.error.message);
-  return j.result;
+  for (let i = 0; ; i++) { // public devnet RPC rate-limits bursts: back off and retry
+    const r = await fetch(RPC, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) });
+    const j = r.status === 429 ? { error: { code: 429, message: "rate limited" } } : await r.json();
+    if (j.error && (j.error.code === 429 || /too many requests|rate limit/i.test(j.error.message)) && i < 6) { await new Promise((r) => setTimeout(r, 300 * 2 ** i)); continue; }
+    if (j.error) throw new Error(j.error.message);
+    return j.result;
+  }
 }
 async function simulate(b64) {
   const r = await rpc("simulateTransaction", [b64, { encoding: "base64", sigVerify: true, commitment: "confirmed" }]);
@@ -95,16 +125,17 @@ async function simulate(b64) {
   }
 }
 async function confirm(sig) {
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 30; i++) {
     const s = (await rpc("getSignatureStatuses", [[sig]])).value[0];
     if (s?.err) throw new Error("transaction failed: " + JSON.stringify(s.err));
     if (s && (s.confirmationStatus === "confirmed" || s.confirmationStatus === "finalized")) return;
-    await new Promise((r) => setTimeout(r, 500));
+    await new Promise((r) => setTimeout(r, 800));
   }
   throw new Error("not confirmed in time");
 }
 
 const hits = new Map();
+setInterval(() => { const t = Date.now(); for (const [k, v] of hits) if (v.every((x) => t - x > 60_000)) hits.delete(k); }, 60_000).unref?.();
 const json = (body, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store" } });
 
 export async function GET() {
@@ -123,8 +154,9 @@ export async function POST(req) {
     if (!Array.isArray(txs) || !txs.length || txs.length > 2) throw new Error("send 1 or 2 transactions");
     const bufs = txs.map((s) => Buffer.from(String(s), "base64"));
     if (bufs.some((b) => b.length > 1232)) throw new Error("transaction too large");
-    const parsed = bufs.map(parse), kinds = parsed.map((t) => vet(t, k.pub));
+    const parsed = bufs.map(parse), vets = parsed.map((t) => vet(t, k.pub)), kinds = vets.map((v) => v.kind);
     if (kinds.at(-1) !== "wots" || (kinds.length === 2 && kinds[0] !== "post")) throw new Error("expected [price post,] signed order");
+    await verifyWots(parsed.at(-1), vets.at(-1).ix); // before paying for anything
     // sign as fee payer
     parsed.forEach((t, i) => sign(null, t.msg, k.priv).copy(bufs[i], t.sigStart));
     const sigs = [];

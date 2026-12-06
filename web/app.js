@@ -72,7 +72,7 @@ function ask(title, text, value = "", unit = "") {
     d.onclose = () => res(d.returnValue === "ok" ? $("dlgInput").value.trim() : null);
   });
 }
-const ls = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} } };
+const ls = { get: (k) => { try { return localStorage.getItem(k); } catch { return null; } }, set: (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); return true; } catch { return false; } } };
 
 // ---------- seed / keyring (encrypted at rest with a passphrase) ----------
 // The 32-byte seed is stored only as AES-256-GCM ciphertext under a PBKDF2-SHA256 key from the user's
@@ -171,7 +171,7 @@ function lock() {
   render();
 }
 let idle = null;
-function touch() { clearTimeout(idle); idle = setTimeout(() => { if (!S.busy) { lock(); toast("Vault locked after 15 minutes idle"); } }, 15 * 60_000); }
+function touch() { clearTimeout(idle); idle = setTimeout(() => { if (S.busy) return touch(); lock(); toast("Vault locked after 15 minutes idle"); }, 15 * 60_000); }
 addEventListener("pointerdown", () => S.seed && touch()); addEventListener("keydown", () => S.seed && touch());
 /** A vault must be passphrase-protected before it holds funds. */
 async function ensureSaved(why = "Before you deposit, protect this vault. ") { return S.saved || protect(S.seed, S.kr, why); }
@@ -228,7 +228,11 @@ async function confirmTx(tx, blockhash, lastValidBlockHeight) {
   return sig;
 }
 async function result(sig) {
-  const t = await conn.getTransaction(sig, { commitment: "confirmed", maxSupportedTransactionVersion: 0 });
+  let t = null;
+  for (let i = 0; i < 5 && !t; i++) { // the tx is confirmed; this read is only for CU and the rejection log
+    try { t = await conn.getTransaction(sig, { commitment: "confirmed", maxSupportedTransactionVersion: 0 }); } catch {}
+    if (!t) await new Promise((r) => setTimeout(r, 600 * (i + 1)));
+  }
   const rej = (t?.meta?.logMessages || []).find((l) => l.includes("op rejected"));
   return { sig, cu: t?.meta?.computeUnitsConsumed, rejected: rej ? (ERR[+(rej.match(/Custom\((\d+)\)/) || [])[1]] || rej) : null };
 }
@@ -305,7 +309,8 @@ function pending() { try { return JSON.parse(ls.get(pendingKey())); } catch { re
 async function runSigned(op, args, label) {
   if (S.busy) return;
   if (!S.acct) return toast("Deposit SOL first to open your vault.", true);
-  const p = pending();
+  let p = pending();
+  if (p && p.nonce === S.acct.nonce) { await refresh().catch(() => {}); p = pending(); } // it may have settled already
   if (p && p.nonce === S.acct.nonce) return toast(`Key #${p.nonce} already signed an order. Resend that one first.`, true);
   if (!(await ensureSaved("Your vault isn't protected yet. Set a passphrase before signing. "))) return;
   if (!(await unlock())) return;
@@ -325,7 +330,8 @@ async function runSigned(op, args, label) {
     ls.set("qday.lastsig." + S.kr.address.toBase58(), JSON.stringify(S.lastSig));
     drawSig();
     cer.step("sign", "done", ms + " ms");
-    ls.set(pendingKey(), JSON.stringify({ nonce, label, ix: Q.ixToJson(s.ix) }));
+    // never broadcast a signature we couldn't record: a lost record could let the same key sign twice
+    if (!ls.set(pendingKey(), JSON.stringify({ nonce, label, ix: Q.ixToJson(s.ix) }))) throw new Error("Couldn't save the signed order in this browser (storage full or blocked), so it wasn't sent");
     log(`Signed <b>${esc(label)}</b> with one-time key #${nonce} in ${ms} ms · ${s.cost.toLocaleString()} hash steps to verify`);
     await submitPending();
   } catch (e) {
@@ -343,6 +349,7 @@ async function submitPending() {
   await relayReady;
   const r = await (RELAY ? sendRelayed : sendPriced)(Q.ixMarkets(ix), [Q.computeIx(), ix], p.label, () => { cer.step("send", "done"); cer.step("verify", "active"); });
   ls.set(pendingKey(), null);
+  if (S.acct) S.acct.nonce = Math.max(S.acct.nonce, p.nonce + 1); // RPC reads can lag the fill
   cer.step("verify", "done", r.cu ? (r.cu / 1000).toFixed(0) + "k CU" : "");
   cer.step("rotate", "done");
   if (r.rejected) {
@@ -702,7 +709,7 @@ $("depositBtn").onclick = async () => {
 $("withdrawBtn").onclick = async () => {
   if (!S.walletPk) await connect();
   const max = collSol();
-  const v = await ask("Withdraw SOL", `Signed with your next one-time key and sent to ${short(S.walletPk.toBase58())}. Available: ${max.toFixed(4)} SOL, minus margin your open positions need.`, max.toFixed(4), "SOL");
+  const v = await ask("Withdraw SOL", `Signed with your next one-time key and sent to ${short(S.walletPk.toBase58())}. Available: ${(Math.floor(max * 1e4) / 1e4).toFixed(4)} SOL, minus margin your open positions need.`, (Math.floor(max * 1e4) / 1e4).toFixed(4), "SOL");
   const amt = Math.floor(+v * LAMPORTS_PER_SOL); if (!amt) return;
   runSigned(4, { lamports: amt, dest: S.walletPk }, `Withdraw ${(+v).toFixed(4)} SOL`);
 };
@@ -710,7 +717,7 @@ $("revealSeed").onclick = async () => {
   const b = $("seedBox"); if (!b.classList.contains("hidden")) { b.classList.add("hidden"); b.textContent = ""; return; }
   if (!(await unlock())) return; b.textContent = Q.hex(S.seed); b.classList.remove("hidden");
 };
-$("lockBtn").onclick = async () => { if (S.seed && S.saved) { lock(); toast("Vault locked"); } else if (!S.saved) protect(); else unlock(); };
+$("lockBtn").onclick = async () => { if (S.busy) return toast("Wait for the current order to settle", true); if (S.seed && S.saved) { lock(); toast("Vault locked"); } else if (!S.saved) protect(); else unlock(); };
 $("passBtn").onclick = async () => { if (!(await unlock())) return; if (await protect(S.seed, S.kr)) toast("Passphrase changed"); };
 $("exportSeed").onclick = async () => {
   if (!(await ensureSaved())) return;
@@ -718,7 +725,7 @@ $("exportSeed").onclick = async () => {
   const blob = new Blob([JSON.stringify({ shorproof: 1, ...savedVault(), program: CONFIG.programId, cluster: CONFIG.cluster }, null, 2)], { type: "application/json" });
   const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `shorproof-vault-${short(S.kr.address.toBase58())}.json`; a.click();
 };
-$("importSeed").onclick = async () => {
+$("importSeed").onclick = async () => { if (S.busy) return;
   const v = await ask("Import a vault", "Paste the contents of a backup file, or a 64-character hex seed. This replaces the vault in this browser, so back up the current one first.", "");
   if (!v) return;
   let seed;
@@ -733,7 +740,7 @@ $("importSeed").onclick = async () => {
   if (!(await protect(seed, kr, "Protect the imported vault on this device. "))) return;
   useKeyring(kr, seed); refresh(); toast("Vault imported");
 };
-$("newSeed").onclick = async () => {
+$("newSeed").onclick = async () => { if (S.busy) return;
   if (S.acct && S.acctLamports > S.rent) {
     const v = await ask("Replace this vault?", "This vault still holds funds. Download its backup first, or they're gone for good. Type REPLACE to continue.", "");
     if (v !== "REPLACE") return;

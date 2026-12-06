@@ -42,10 +42,10 @@ On Solana your address *is* your ed25519 public key. Shor's algorithm turns a pu
 
 **Prices: Pyth Pro (Lazer), verified on-chain.**
 - Each order goes out as two transactions signed together. The first posts signed Pyth Pro prices (an ed25519 precompile instruction, then `post_prices`, which checks the Pyth signer through the instructions sysvar). The second is the WOTS-signed order. Posting is permissionless, and a market's price only moves forward in time.
-- Orders need prices under 30 s old, and markets whose session is closed (FX, metals and stocks at the weekend) refuse new trades.
+- Orders need prices under 15 s old, and markets whose session is closed (FX, metals and stocks at the weekend) refuse new trades.
 - The Pyth Pro key stays server-side in a Vercel edge function (`web/api/prices.js`, env `PYTH_PRO_KEY`).
 
-**Gas-free trading.** Shorproof pays network fees through a relay (`web/api/relay.js`, env `RELAYER_KEY`), so trading, closing and withdrawing need no wallet, only hash keys. The relay key is only the fee payer and can't change an order: the WOTS signature covers market, size, limit and withdrawal address. It only relays Shorproof price posts and WOTS-signed ops, never lets an instruction touch its own account, caps priority fees, simulates every transaction first (a failing one costs nothing) and rate-limits per IP. A trade costs the relay about 0.000015 SOL. Users still need SOL to deposit collateral.
+**Gas-free trading.** Shorproof pays network fees through a relay (`web/api/relay.js`, env `RELAYER_KEY`), so trading, closing and withdrawing need no wallet, only hash keys. The relay key is only the fee payer and can't change an order: the WOTS signature covers market, size, limit and withdrawal address. Before paying for anything it checks the order's WOTS signature against the vault's current on-chain key, so only real vault owners can spend its SOL. It only relays price posts and WOTS-signed ops, never lets an instruction touch its own account, refuses priority fees and extra ed25519 signatures, simulates every transaction first (a failing one costs nothing) and rate-limits per IP. A trade costs the relay about 0.000015 SOL. Users still need SOL to deposit collateral.
 
 **Risk**
 - Cross-margin with SOL collateral. Initial margin uses each market's own leverage cap; 2.5% maintenance, 0.10% fee. A signed limit price guards slippage.
@@ -84,6 +84,8 @@ PYTH_PRO_KEY=... node scripts/e2e.mjs ~/.config/solana/id.json
 ```
 
 ## Honest limits
+
+- Holding a position in a market whose session is closed (FX, metals and stocks at the weekend) blocks new orders on the whole account until it reopens, because margin needs a fresh price for every held market.
 
 - Only the markets you hold (plus SOL, which prices collateral) are priced in each order, so a stale feed elsewhere never blocks you.
 - Devnet, not audited.

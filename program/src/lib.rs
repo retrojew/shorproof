@@ -315,7 +315,7 @@ fn load_markets(program_id: &Pubkey, ais: &[AccountInfo], from: usize, stale_us:
             return Err(E::BadAccount.into());
         }
         let ts = rd_u64(&d, M_PTS);
-        let fresh = ts + stale_us >= now_us && ts <= now_us + 5_000_000;
+        let fresh = ts + stale_us >= now_us && ts <= now_us + 30_000_000;
         out[n] = Mk {
             idx: rd_u16(&d, M_IDX),
             ai: k,
@@ -374,15 +374,17 @@ fn move_lamports(from: &AccountInfo, to: &AccountInfo, amt: u64) -> ProgramResul
 }
 
 /// (equity usd, total notional usd, initial-margin requirement usd). Needs a fresh price for
-/// SOL (collateral) and every market the account holds.
-fn health(coll_l: i128, pos: &[Pos; SLOTS], mk: &[Mk], pool: &Pool) -> Result<(i128, i128, i128), ProgramError> {
+/// SOL (collateral) and every market the account holds. With `gains` false, unrealized profit
+/// doesn't count (withdrawals can't take collateral out against paper gains).
+fn health(coll_l: i128, pos: &[Pos; SLOTS], mk: &[Mk], pool: &Pool, gains: bool) -> Result<(i128, i128, i128), ProgramError> {
     let sol = find(mk, 0)?.px;
     let mut eq = lamports_to_usd(coll_l, sol);
     let (mut nt, mut im) = (0, 0);
     for p in pos.iter().filter(|p| p.qty != 0) {
         let m = find(mk, p.m)?;
         let n = notional(p.qty, m.px);
-        eq += pnl(p.qty, p.entry, m.px);
+        let u = pnl(p.qty, p.entry, m.px);
+        eq += if gains { u } else { u.min(0) };
         nt += n;
         im += n / m.max_lev.min(pool.max_lev).max(1);
     }
@@ -740,7 +742,7 @@ fn trade(program_id: &Pubkey, accounts: &[AccountInfo], p: &[u8]) -> ProgramResu
         return Err(E::PoolLiquidity.into());
     }
     if increasing {
-        let (eq, _, im) = health(coll_after, &pos, mk, &pool)?;
+        let (eq, _, im) = health(coll_after, &pos, mk, &pool, true)?;
         if eq < im {
             return Err(E::Margin.into());
         }
@@ -812,7 +814,7 @@ fn withdraw(program_id: &Pubkey, accounts: &[AccountInfo], p: &[u8]) -> ProgramR
     if pos.iter().any(|q| q.qty != 0) {
         let mut mk = [Mk { idx: 0, ai: 0, px: 0, max_lev: 1, skew_bps: 0, active: false }; MAX_MKTS_PER_IX];
         let nm = load_markets(program_id, accounts, 3, pool.stale_us, now_us()?, &mut mk)?;
-        let (eq, _, im) = health(coll - amt, &pos, &mk[..nm], &pool)?;
+        let (eq, _, im) = health(coll - amt, &pos, &mk[..nm], &pool, false)?;
         if eq < im {
             return Err(E::Margin.into());
         }
@@ -841,7 +843,7 @@ fn liquidate(program_id: &Pubkey, accounts: &[AccountInfo]) -> ProgramResult {
     let mk = &mk[..nm];
     let pos = positions(&acct.try_borrow_data()?);
     let coll = free_lamports(acct, ACCT_LEN)?;
-    let (eq, nt, _) = health(coll, &pos, mk, &pool)?;
+    let (eq, nt, _) = health(coll, &pos, mk, &pool, true)?;
     if nt == 0 || eq * 10_000 >= nt * pool.maint_bps {
         return Err(E::NotLiquidatable.into());
     }
