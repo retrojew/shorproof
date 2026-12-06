@@ -166,15 +166,16 @@ async function backupWords(seed) {
 }
 const savedVault = () => { try { const v = JSON.parse(ls.get(VAULT)); return v?.ct ? v : null; } catch { return null; } };
 /** Ask for a new passphrase (twice) and store the seed encrypted. Returns false if cancelled. */
-async function protect(seed = S.seed, kr = S.kr, why = "", words = true) {
+async function protect(seed = S.seed, kr = S.kr, why = "", words = true, known = !!savedVault()?.words) {
   if (words && !(await backupWords(seed))) return false;
   const p1 = await askPass("Choose a passphrase", `${why}It locks your vault's keys on this device, so you don't type 24 words every time. Use 12+ characters, ideally 4 or more random words. Forgot it? Restore from your 24 words.`, true);
   if (p1 == null) return false;
-  if (!passStrength(p1).ok) { toast("Choose a stronger passphrase", true); return protect(seed, kr, why, false); }
+  if (!passStrength(p1).ok) { toast("Choose a stronger passphrase", true); return protect(seed, kr, why, false, known || words); }
   const p2 = await askPass("Repeat the passphrase", "Type it once more to confirm.");
   if (p2 == null) return false;
-  if (p1 !== p2) { toast("The passphrases don't match", true); return protect(seed, kr, why, false); }
-  ls.set(VAULT, JSON.stringify(await sealSeed(seed, p1, kr)));
+  if (p1 !== p2) { toast("The passphrases don't match", true); return protect(seed, kr, why, false, known || words); }
+  // words: 1 = the 24 words were shown (or typed in) once; the app never shows them again
+  ls.set(VAULT, JSON.stringify({ ...(await sealSeed(seed, p1, kr)), ...(known || words ? { words: 1 } : {}) }));
   ls.set(PLAIN, null);
   S.saved = true; touch(); render();
   return true;
@@ -195,7 +196,6 @@ function lock() {
   if (!S.saved) return;
   const v = savedVault();
   S.seed = null; S.kr = { address: new PublicKey(v.account), root0: unhex(v.root0), locked: true };
-  $("seedBox").classList.add("hidden"); $("seedBox").replaceChildren();
   render();
 }
 let idle = null;
@@ -464,6 +464,7 @@ function render() {
   $("keyChip").title = locked ? "Vault locked: your passphrase unlocks it when you sign" : !S.saved && S.acct ? "Vault not protected: set a passphrase" : "Your current one-time key";
   $("lockBtn").textContent = !S.saved ? "Set passphrase" : S.seed ? "Lock vault" : "Unlock vault";
   $("passBtn").classList.toggle("hidden", !S.saved);
+  $("revealSeed").classList.toggle("hidden", !S.saved || !!savedVault()?.words);
   $("vLock").textContent = !S.saved ? (S.acct ? "Not protected · set a passphrase" : "Not saved yet · you'll set a passphrase at your first deposit") : S.seed ? "Unlocked · locks after 15 min idle" : "Locked · passphrase needed to sign";
   const maint = maintBps() / 1e4, ratio = h.notional ? h.equity / h.notional : null, scale = 0.2;
   $("hMaint").style.left = (maint / scale) * 100 + "%";
@@ -741,9 +742,11 @@ $("withdrawBtn").onclick = async () => {
   const amt = Math.floor(+v * LAMPORTS_PER_SOL); if (!amt) return;
   runSigned(4, { lamports: amt, dest: S.walletPk }, `Withdraw ${(+v).toFixed(4)} SOL`);
 };
+// one-time backup for vaults made before the 24 words existed; hidden for good once done
 $("revealSeed").onclick = async () => {
-  const b = $("seedBox"); if (!b.classList.contains("hidden")) { b.classList.add("hidden"); b.replaceChildren(); return; }
-  if (!(await unlock())) return; fillWords(b, await seedToWords(S.seed)); b.classList.remove("hidden");
+  const v = savedVault(); if (!v || v.words) return;
+  if (!(await unlock()) || !(await backupWords(S.seed))) return;
+  ls.set(VAULT, JSON.stringify({ ...savedVault(), words: 1 })); render(); toast("Backed up. The words won't be shown again.");
 };
 $("lockBtn").onclick = async () => { if (S.busy) return toast("Wait for the current order to settle", true); if (S.seed && S.saved) { lock(); toast("Vault locked"); } else if (!S.saved) protect(); else unlock(); };
 $("passBtn").onclick = async () => { if (!(await unlock())) return; if (await protect(S.seed, S.kr, "", false)) toast("Passphrase changed"); };
@@ -766,7 +769,7 @@ $("importSeed").onclick = async () => { if (S.busy) return;
   if (!seed && /^[0-9a-fA-F]{64}$/.test(v)) seed = unhex(v.toLowerCase());
   if (!seed) return toast("That's not 24 words, a backup file or a 64-character seed", true);
   const kr = Q.keyring(seed);
-  if (!(await protect(seed, kr, "Protect the restored vault on this device. ", false))) return;
+  if (!(await protect(seed, kr, "Protect the restored vault on this device. ", false, true))) return;
   useKeyring(kr, seed); refresh(); toast("Vault restored");
 };
 $("newSeed").onclick = async () => { if (S.busy) return;
