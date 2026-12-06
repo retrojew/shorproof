@@ -139,7 +139,7 @@ async function sendPriced(idxs, ixs, label, onSent) {
   if (res.value.err) throw new Error("Transaction failed: " + JSON.stringify(res.value.err));
   return result(sig);
 }
-/** Gasless path: QDAY's relay pays the fees for WOTS-signed ops (the hash signature is the only authority). */
+/** Gasless path: shorproof's relay pays the fees for WOTS-signed ops (the hash signature is the only authority). */
 let RELAY = null;
 const relayReady = fetch("/api/relay").then((r) => r.json()).then((j) => { if (j.enabled) RELAY = new PublicKey(j.payer); }).catch(() => {});
 async function relay(txs) {
@@ -155,7 +155,7 @@ async function sendRelayed(idxs, ixs, label, onSent) {
   else txs = [(await Q.buildTx(conn, RELAY, ixs, alt)).tx];
   onSent?.();
   const sigs = await relay(txs), sig = sigs.at(-1);
-  log(`${esc(label)}: ${idxs.length ? "Pyth prices posted, order " : ""}sent gas-free via the QDAY relay <a href="${EXPL(sig)}" target="_blank">${short(sig)}</a>`);
+  log(`${esc(label)}: ${idxs.length ? "Pyth prices posted, order " : ""}sent gas-free via the shorproof relay <a href="${EXPL(sig)}" target="_blank">${short(sig)}</a>`);
   return result(sig);
 }
 
@@ -580,7 +580,7 @@ $("withdrawBtn").onclick = async () => {
 $("revealSeed").onclick = () => { const b = $("seedBox"); b.textContent = Q.hex(S.seed); b.classList.toggle("hidden"); };
 $("exportSeed").onclick = () => {
   const blob = new Blob([JSON.stringify({ qday: 2, seed: Q.hex(S.seed), account: S.kr.address.toBase58(), program: CONFIG.programId, cluster: CONFIG.cluster }, null, 2)], { type: "application/json" });
-  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `qday-vault-${short(S.kr.address.toBase58())}.json`; a.click();
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `shorproof-vault-${short(S.kr.address.toBase58())}.json`; a.click();
 };
 $("importSeed").onclick = async () => {
   const v = await ask("Import seed", "Paste a 64-character hex seed. This replaces the vault in this browser, so back up the current one first.", "");

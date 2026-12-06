@@ -3,9 +3,9 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>QDAY · Perps that outlast Q-Day</title>
+<title>shorproof · Perps that outlast Q-Day</title>
 <meta name="description" content="Perpetual futures on Solana from an account no ed25519 key controls. Every order is signed with a hash-based one-time key and verified on-chain." />
-<meta property="og:title" content="QDAY · Perps that outlast Q-Day" />
+<meta property="og:title" content="shorproof · Perps that outlast Q-Day" />
 <meta property="og:description" content="Post-quantum custody for perpetual futures on Solana." />
 <meta property="og:image" content="/assets/threads.webp" />
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2304060a'/%3E%3Cpath d='M19.5 6.6A10 10 0 1 0 25.4 12.5' fill='none' stroke='%23e9f2f6' stroke-width='2.6' stroke-linecap='round'/%3E%3Ccircle cx='23.6' cy='8.4' r='1.9' fill='%23ff6a2b'/%3E%3C/svg%3E" />
@@ -26,9 +26,9 @@
 <div class="grain" aria-hidden="true"></div>
 
 <header class="nav">
-  <a class="brand" href="/" aria-label="QDAY home">
+  <a class="brand" href="/" aria-label="shorproof home">
     <svg class="mark" viewBox="0 0 32 32" aria-hidden="true"><path d="M19.5 6.6A10 10 0 1 0 25.4 12.5" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><circle cx="23.6" cy="8.4" r="1.9" fill="var(--ember)"/></svg>
-    <span>QDAY</span>
+    <span>shorproof</span>
   </a>
   <nav class="links">
     <a href="#break">The break</a>
@@ -78,7 +78,7 @@
     <div class="break-copy">
       <h2 class="h2 split">On Solana, your address <em>is</em> your public key.</h2>
       <p data-reveal>That's fine while nobody can run ed25519 backwards. Shor's algorithm can. On a large enough quantum computer, it turns any public key into its private key, and every account guarded only by ed25519 becomes readable and spendable.</p>
-      <p data-reveal>Perp venues hold leveraged collateral for months. QDAY moves custody of that collateral onto hash functions today, so there's no race against the day the machine turns on.</p>
+      <p data-reveal>Perp venues hold leveraged collateral for months. Shorproof moves custody of that collateral onto hash functions today, so there's no race against the day the machine turns on.</p>
       <dl class="facts" data-reveal>
         <div><dt class="mono">ed25519 vs Shor</dt><dd>broken</dd></div>
         <div><dt class="mono">keccak vs Grover</dt><dd>halved, still ~96-bit</dd></div>
@@ -149,7 +149,7 @@
       <tr><th>Counterparty</th><td>Shared pool; net OI capped at 50% of pool value</td></tr>
       <tr><th>Fees</th><td>0.10% of notional, to the pool</td></tr>
       <tr><th>Liquidation</th><td>Permissionless, 0.5% bonus, no signature from the account</td></tr>
-      <tr><th>Gas</th><td>Free. QDAY's relay pays network fees and can't change or move anything. A wallet is only needed to deposit.</td></tr>
+      <tr><th>Gas</th><td>Free. Shorproof's relay pays network fees and can't change or move anything. A wallet is only needed to deposit.</td></tr>
     </table>
   </div>
 </section>
@@ -173,12 +173,12 @@
   <div class="final-media" aria-hidden="true"><img src="assets/ice.webp" alt="" loading="lazy" /></div>
   <div class="final-inner">
     <h2 class="display-sm split">Put your margin <em>on ice.</em></h2>
-    <a class="btn ember" href="/app" data-reveal>Launch QDAY <span class="arr">→</span></a>
+    <a class="btn ember" href="/app" data-reveal>Launch shorproof <span class="arr">→</span></a>
   </div>
 </section>
 
 <footer class="foot mono">
-  <span>QDAY · devnet</span>
+  <span>shorproof · devnet</span>
   <a id="progLink" target="_blank" rel="noopener">program</a>
   <a href="https://github.com/retrojew/qday" target="_blank" rel="noopener">github</a>
   <span class="dim">imagery generated with Runway</span>

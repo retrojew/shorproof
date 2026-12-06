@@ -3,7 +3,7 @@ body { min-height: 100vh; background: radial-gradient(900px 420px at 78% -120px,
 
 /* ---------- top bar ---------- */
 .bar { position: sticky; top: 0; z-index: 40; height: 58px; display: flex; align-items: center; gap: 28px; padding: 0 20px; border-bottom: 1px solid var(--hair); background: rgba(4,6,10,.82); backdrop-filter: blur(14px); }
-.brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font: 600 14px var(--sans); letter-spacing: .22em; }
+.brand { display: flex; align-items: center; gap: 10px; text-decoration: none; font: 600 15px var(--sans); letter-spacing: .04em; }
 .views { position: relative; display: flex; gap: 2px; }
 .views button { position: relative; z-index: 1; background: none; border: 0; padding: 8px 14px; color: var(--dim); font-size: 13px; transition: color .3s; }
 .views button.on, .views button:hover { color: var(--frost); }

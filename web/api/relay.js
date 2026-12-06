@@ -1,6 +1,6 @@
-// Gas relay: QDAY pays network fees so users trade with nothing but their hash keys.
+// Gas relay: shorproof pays network fees so users trade with nothing but their hash keys.
 // The relayer key is only the fee payer. Orders are WOTS-signed over market, size, limit and
-// withdraw destination, so the relay can't alter them, and it refuses anything that isn't a QDAY
+// withdraw destination, so the relay can't alter them, and it refuses anything that isn't a shorproof
 // price post or a WOTS-signed op (trade / withdraw / rotate). Every tx is simulated first, so a
 // failing tx costs nothing.
 //   GET  /api/relay            → { payer, enabled }

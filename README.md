@@ -1,4 +1,4 @@
-# QDAY: post-quantum perps on Solana
+# shorproof: post-quantum perps on Solana
 
 **Perpetual futures where your margin account is owned by a hash-based Winternitz key, not ed25519.**
 The program verifies every order's one-time signature itself, using the `sol_keccak256` syscall. A quantum computer that breaks ed25519 still can't move your collateral or positions, because ed25519 only pays gas.
@@ -7,7 +7,7 @@ Live: https://www.shorproof.net (landing) · https://www.shorproof.net/app (trad
 
 ## Why
 
-On Solana your address *is* your ed25519 public key. Shor's algorithm turns a public key into its private key, so on Q-Day every ed25519-only account is open to whoever owns the machine. Perp venues hold leveraged collateral for months. QDAY moves custody of that collateral onto hash-based signatures today, without waiting for a protocol-level change.
+On Solana your address *is* your ed25519 public key. Shor's algorithm turns a public key into its private key, so on Q-Day every ed25519-only account is open to whoever owns the machine. Perp venues hold leveraged collateral for months. Shorproof moves custody of that collateral onto hash-based signatures today, without waiting for a protocol-level change.
 
 ## How it works
 
@@ -45,7 +45,7 @@ On Solana your address *is* your ed25519 public key. Shor's algorithm turns a pu
 - Orders need prices under 30 s old, and markets whose session is closed (FX, metals and stocks at the weekend) refuse new trades.
 - The Pyth Pro key stays server-side in a Vercel edge function (`web/api/prices.js`, env `PYTH_PRO_KEY`).
 
-**Gas-free trading.** QDAY pays network fees through a relay (`web/api/relay.js`, env `RELAYER_KEY`), so trading, closing and withdrawing need no wallet, only hash keys. The relay key is only the fee payer and can't change an order: the WOTS signature covers market, size, limit and withdrawal address. It only relays QDAY price posts and WOTS-signed ops, never lets an instruction touch its own account, caps priority fees, simulates every transaction first (a failing one costs nothing) and rate-limits per IP. A trade costs the relay about 0.000015 SOL. Users still need SOL to deposit collateral.
+**Gas-free trading.** Shorproof pays network fees through a relay (`web/api/relay.js`, env `RELAYER_KEY`), so trading, closing and withdrawing need no wallet, only hash keys. The relay key is only the fee payer and can't change an order: the WOTS signature covers market, size, limit and withdrawal address. It only relays Shorproof price posts and WOTS-signed ops, never lets an instruction touch its own account, caps priority fees, simulates every transaction first (a failing one costs nothing) and rate-limits per IP. A trade costs the relay about 0.000015 SOL. Users still need SOL to deposit collateral.
 
 **Risk**
 - Cross-margin with SOL collateral. Initial margin uses each market's own leverage cap; 2.5% maintenance, 0.10% fee. A signed limit price guards slippage.
@@ -89,7 +89,7 @@ PYTH_PRO_KEY=... node scripts/e2e.mjs ~/.config/solana/id.json
 - Devnet, not audited.
 - All 168 markets are listed on-chain, but this deployment's Pyth Pro trial key is entitled to 15 feeds. The others show "awaiting feed access" until the subscription is widened; no code change needed.
 - 24-byte chains give about 192-bit classical and about 96-bit quantum preimage security. That's a deliberate trade-off to fit Solana's transaction size limit.
-- The pool admin, the oracle and the validators are still ed25519. QDAY protects *user custody*, not the whole chain.
+- The pool admin, the oracle and the validators are still ed25519. Shorproof protects *user custody*, not the whole chain.
 - No funding rate and no LP shares yet. The pool is seeded by the deployer.
 
 Built during the Solana Perps & Prediction Markets hackathon (Dec 2026). Open-source dependencies: `solana-program`, `@solana/web3.js`, Pyth Pro, `@noble/hashes`, `lightweight-charts`.
