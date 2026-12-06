@@ -255,3 +255,12 @@ dialog.picker[open] { display: flex; animation: pkin .35s var(--ease); }
 .pk-tbl .nm { color: var(--dim); margin-left: 10px; font-size: 12px; }
 .pk-foot { margin: 0; padding: 10px 20px; border-top: 1px solid var(--hair); font-size: 11px; color: var(--dim); }
 @media (max-width: 640px) { .pk-tbl th:nth-child(3), .pk-tbl td:nth-child(3), .pk-tbl th:nth-child(4), .pk-tbl td:nth-child(4) { display: none; } .pk-tbl .nm { display: block; margin: 2px 0 0; } }
+/* passphrase strength meter */
+.meter { margin: 10px 0 4px; display: grid; gap: 6px; }
+.meter b { display: block; height: 4px; border-radius: 4px; background: var(--hair2); overflow: hidden; }
+.meter i { display: block; height: 100%; width: 0; background: var(--glacier); transition: width .2s, background .2s; }
+.meter span { font-size: 12px; color: var(--glacier); min-height: 1em; }
+.meter.weak i { background: #ff7a59; } .meter.weak span { color: #ffb08f; }
+.meter.good i { background: #e8c66a; }
+.meter.strong i { background: var(--long); } .meter.strong span { color: var(--long); }
+button:disabled.solid { opacity: .45; cursor: not-allowed; }

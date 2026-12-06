@@ -85,18 +85,56 @@ async function openSeed(v, pass) {
   try { return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: unhex(v.iv) }, await kdf(pass, unhex(v.salt)), unhex(v.ct))); }
   catch { throw new Error("Wrong passphrase"); }
 }
-function askPass(title, text) {
+// Passphrase strength: rough guessing-entropy estimate (character pool × effective length, with
+// penalties for repeats, keyboard/alphabet runs and common passwords). New passphrases need ≥ 12
+// characters and ~60 bits, which at 600k PBKDF2 rounds per guess is far beyond any realistic search.
+const COMMON = /^(password|passw0rd|qwerty|qwertyuiop|asdfgh|zxcvbn|letmein|iloveyou|welcome|admin|monkey|dragon|football|baseball|sunshine|princess|master|shadow|superman|trustno1|abc123|solana|bitcoin|ethereum|crypto|shorproof|qday|wallet|secret|changeme|whatever|freedom|starwars|pokemon)/;
+const RUNS = ["0123456789", "abcdefghijklmnopqrstuvwxyz", "qwertyuiop", "asdfghjkl", "zxcvbnm"];
+function passStrength(p) {
+  if (!p) return { bits: 0, ok: false, note: "" };
+  let pool = 0;
+  if (/[a-z]/.test(p)) pool += 26; if (/[A-Z]/.test(p)) pool += 26; if (/[0-9]/.test(p)) pool += 10; if (/[^a-zA-Z0-9]/.test(p)) pool += 33;
+  let eff = 0; const s = p.toLowerCase();
+  for (let i = 0; i < s.length; i++) {
+    const rep = i > 0 && s[i] === s[i - 1];
+    const run = i > 0 && RUNS.some((r) => { const k = r.indexOf(s[i - 1]); return k >= 0 && (r[k + 1] === s[i] || r[k - 1] === s[i]); });
+    eff += rep || run ? 0.15 : 1;
+  }
+  const uniq = new Set(s).size;
+  let bits = Math.log2(Math.max(pool, 1)) * eff * Math.min(1, uniq / 8);
+  const base = s.replace(/[^a-z]/g, "");
+  const common = COMMON.test(base) && base.length >= s.replace(/[^a-z0-9]/g, "").length * 0.5;
+  if (common) bits = Math.min(bits, 20);
+  const note = p.length < 12 ? `${12 - p.length} more character${p.length === 11 ? "" : "s"} needed`
+    : common ? "Too common: attackers try these first"
+    : bits < 60 ? "Too easy to guess: add another word or mix in numbers and symbols"
+    : bits < 80 ? "Good" : "Strong";
+  return { bits, ok: p.length >= 12 && !common && bits >= 60, note };
+}
+function askPass(title, text, meter = false) {
   return new Promise((res) => {
-    const inp = $("dlgInput"); inp.type = "password"; inp.autocomplete = "current-password";
-    ask(title, text, "").then((v) => { inp.type = "text"; inp.autocomplete = "off"; res(v); });
+    const inp = $("dlgInput"), m = $("dlgMeter"), ok = $("dlgOk");
+    inp.type = "password"; inp.autocomplete = meter ? "new-password" : "current-password";
+    const upd = () => {
+      const r = passStrength(inp.value);
+      m.querySelector("i").style.width = Math.min(100, (r.bits / 90) * 100) + "%";
+      m.className = "meter " + (!inp.value ? "" : r.ok ? (r.bits >= 80 ? "strong" : "good") : "weak");
+      m.querySelector("span").textContent = r.note; ok.disabled = !r.ok;
+    };
+    if (meter) { m.classList.remove("hidden"); inp.oninput = upd; upd(); }
+    ask(title, text, "").then((v) => {
+      inp.type = "text"; inp.autocomplete = "off"; inp.oninput = null; ok.disabled = false; m.classList.add("hidden");
+      res(v);
+    });
+    if (meter) upd();
   });
 }
 const savedVault = () => { try { const v = JSON.parse(ls.get(VAULT)); return v?.ct ? v : null; } catch { return null; } };
 /** Ask for a new passphrase (twice) and store the seed encrypted. Returns false if cancelled. */
 async function protect(seed = S.seed, kr = S.kr, why = "") {
-  const p1 = await askPass("Choose a passphrase", `${why}Your vault's keys are stored encrypted with it on this device. At least 8 characters. There is no reset: if you forget it, only your backup file and its passphrase can restore the vault.`);
+  const p1 = await askPass("Choose a passphrase", `${why}Your vault's keys are stored encrypted with it on this device. Use 12+ characters, ideally 4 or more random words. There is no reset: if you forget it, only your backup file and its passphrase can restore the vault.`, true);
   if (p1 == null) return false;
-  if (p1.length < 8) { toast("Use at least 8 characters", true); return protect(seed, kr, why); }
+  if (!passStrength(p1).ok) { toast("Choose a stronger passphrase", true); return protect(seed, kr, why); }
   const p2 = await askPass("Repeat the passphrase", "Type it once more to confirm.");
   if (p2 == null) return false;
   if (p1 !== p2) { toast("The passphrases don't match", true); return protect(seed, kr, why); }

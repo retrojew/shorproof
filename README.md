@@ -13,7 +13,7 @@ On Solana your address *is* your ed25519 public key. Shor's algorithm turns a pu
 
 | Piece | Detail |
 |---|---|
-| Seed | 32 random bytes, stored only encrypted (AES-256-GCM, key from your passphrase via PBKDF2-SHA256, 600k rounds). It is decrypted in memory to sign and locks after 15 min idle. Symmetric crypto stays safe against quantum attacks. Backups are the encrypted file |
+| Seed | 32 random bytes, stored only encrypted (AES-256-GCM, key from your passphrase via PBKDF2-SHA256, 600k rounds). Passphrases need 12+ characters and pass a strength check (common passwords refused). It is decrypted in memory to sign and locks after 15 min idle. Symmetric crypto stays safe against quantum attacks. Backups are the encrypted file |
 | One-time key `k` | 30 chains × 24-byte keccak values. Winternitz w=256: 28 message digits plus a 16-bit checksum |
 | Public key | Each chain hashed 255 times; the account stores only the 32-byte root |
 | Account | `PDA("acct3", root₀)`, up to 8 open positions. No ed25519 key owns it |
