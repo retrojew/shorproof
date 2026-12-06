@@ -617,6 +617,12 @@ document.fonts?.ready.then(() => setView(document.querySelector("#views button.o
 refreshPrices().then(loadChart);
 refresh().catch((e) => toast("RPC error: " + parseErr(e), true));
 refreshMarkets().catch(() => {});
+// markets.js "live" flags are a build-time snapshot; ask the proxy what the key can read now.
+fetch(`${CONFIG.priceApi}?entitled=1&ids=${[...new Set(MK.map((m) => m.feed))].join(",")}`).then((r) => r.json()).then((j) => {
+  const yes = new Set(j.entitled || []), no = new Set(j.denied || []);
+  MK.forEach((m) => { if (yes.has(m.feed)) m.live = true; else if (no.has(m.feed)) m.live = false; });
+  refreshPrices();
+}).catch(() => {});
 setInterval(refreshPrices, 2500);
 setInterval(() => refresh().catch(() => {}), 6000);
 setInterval(() => refreshMarkets().catch(() => {}), 20000);

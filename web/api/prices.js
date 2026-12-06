@@ -16,6 +16,17 @@ export default async function handler(req) {
   const solana = u.searchParams.get("solana") === "1";
   let ids = [...new Set((u.searchParams.get("ids") || "").split(",").map(Number).filter((n) => Number.isInteger(n) && n > 0))];
   if (!ids.length || ids.length > (solana ? 12 : 200)) return json({ error: "bad ids" }, 400);
+  // ?entitled=1: which of these feeds this deployment's key can read (cached 10 min), so markets
+  // switch on by themselves when the Pyth subscription widens.
+  if (u.searchParams.get("entitled") === "1") {
+    const ok = [], no = []; let i = 0;
+    const one = async () => { while (i < ids.length) { const id = ids[i++];
+      const r = await fetch(LAZER, { method: "POST", headers: { Authorization: `Bearer ${key}`, "content-type": "application/json" },
+        body: JSON.stringify({ priceFeedIds: [id], properties: ["price"], formats: [], channel: "fixed_rate@200ms" }) });
+      if (r.ok) ok.push(id); else if (r.status === 403) no.push(id); } }; // other errors (rate limits): unknown
+    await Promise.all([one(), one(), one(), one()]);
+    return json({ entitled: ok, denied: no }, 200, "public, s-maxage=600, stale-while-revalidate=3600");
+  }
   const gone = [];
   if (!solana) ids = ids.filter((i) => !denied.has(i) || !gone.push(i));
   for (let tries = 0; tries < 24 && ids.length; tries++) {
