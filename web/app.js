@@ -9,7 +9,7 @@ const conn = new Connection(CONFIG.rpc, "confirmed");
 const EXPL = (k, t = "tx") => `https://explorer.solana.com/${t}/${k}?cluster=${CONFIG.cluster}`;
 const ERR = { 6000: "bad instruction data", 6001: "bad account", 6002: "bad price update", 6003: "price is stale or the market is closed", 6004: "bad signature", 6005: "price moved past your limit", 6006: "not enough margin", 6007: "pool can't cover that payout", 6008: "open-interest cap reached for this market", 6009: "account is healthy", 6010: "unauthorized", 6011: "math overflow", 6012: "max 8 open positions", 6013: "market is not active" };
 const MK = Q.MARKETS;
-const WATCH = ["SOL", "BTC", "ETH", "XRP", "BNB", "HYPE", "DOGE", "EUR/USD", "USD/JPY", "XAU", "XAG", "QQQ", "TSLA", "PYTH", "USD/CNH"];
+const WATCH = ["SOL", "BTC", "ETH", "XRP", "BNB", "HYPE", "DOGE", "EUR/USD", "USD/JPY", "XAU", "XAG", "QQQ", "TSLA", "PYTH", "USD/CNH", "VOO", "JITOSOL"];
 
 const S = {
   m: 0, side: 1, wallet: null, walletPk: null, burner: null,
@@ -40,6 +40,8 @@ function status(i) {
   if (q.session === "closed" || Date.now() / 1000 - q.ts > (S.pool?.maxStale || 30)) return "closed";
   return "live";
 }
+/** Markets the Pyth key can price. The rest stay listed on-chain but hidden until access widens. */
+const shown = () => MK.filter((m) => status(m.i) !== "nofeed");
 const STATUS = { live: "Live", closed: "Closed", nofeed: "No feed access", loading: "…" };
 /** Side as the trader sees it: long USD/JPY = short the yen base. */
 const viewSide = (m, qty) => (m.invert ? -Math.sign(qty) : Math.sign(qty));
@@ -281,7 +283,7 @@ function render() {
   // watchlist strip
   if (!$("markets").children.length) {
     $("markets").innerHTML = WATCH.map((s) => MK.find((x) => x.sym === s)).filter(Boolean).map((x) => `<button class="mkt" data-m="${x.i}"><b>${esc(x.sym)}</b><span class="p" id="mp${x.i}">—</span><small id="ma${x.i}"></small></button>`).join("")
-      + `<button class="mkt more" id="allMkts"><b>All ${MK.length} markets</b><kbd>/</kbd></button>`;
+      + `<button class="mkt more" id="allMkts"><b>All markets</b><kbd>/</kbd></button>`;
   }
   [...$("markets").querySelectorAll("[data-m]")].forEach((b) => {
     const i = +b.dataset.m, q = quoteOf(i), s = status(i);
@@ -371,8 +373,8 @@ function render() {
   if (S.pool) {
     const poolSol = (S.poolLamports - S.poolRent) / LAMPORTS_PER_SOL;
     const oi = S.mkts.map((x, i) => x && (x.long || x.short) ? `<dt>${esc(MK[i].sym)} OI long / short</dt><dd class="mono">${fmtUsd(x.long * (S.prices[i] || x.price), 0)} / ${fmtUsd(x.short * (S.prices[i] || x.price), 0)}</dd>` : "").join("");
-    const listed = S.mkts.filter(Boolean).length, live = MK.filter((_, i) => status(i) === "live").length;
-    $("poolKv").innerHTML = `<dt>Liquidity</dt><dd class="mono">${poolSol.toFixed(3)} SOL · ${fmtUsd(poolSol * (S.prices[0] || 0), 0)}</dd><dt>Markets</dt><dd class="mono">${listed || MK.length} listed · ${live} trading now</dd>${oi}
+    const live = MK.filter((_, i) => status(i) === "live").length;
+    $("poolKv").innerHTML = `<dt>Liquidity</dt><dd class="mono">${poolSol.toFixed(3)} SOL · ${fmtUsd(poolSol * (S.prices[0] || 0), 0)}</dd><dt>Markets</dt><dd class="mono">${shown().length} available · ${live} trading now</dd>${oi}
       <dt>Volume · trades</dt><dd class="mono">${fmtUsd(S.pool.volumeUsd, 0)} · ${S.pool.trades}</dd>
       <dt>Fees earned</dt><dd class="mono">${fmtSol(S.pool.feesLamports)}</dd>`;
   } else $("poolKv").innerHTML = `<dt>Pool</dt><dd class="mono">loading…</dd>`;
@@ -398,16 +400,16 @@ function render() {
 // ---------- market picker ----------
 function renderPicker() {
   const { q, cls } = S.pick, t = q.trim().toLowerCase();
-  const list = MK.filter((m) => (cls < 0 || m.cls === cls) && (!t || m.sym.toLowerCase().includes(t) || m.name.toLowerCase().includes(t)));
+  const list = shown().filter((m) => (cls < 0 || m.cls === cls) && (!t || m.sym.toLowerCase().includes(t) || m.name.toLowerCase().includes(t)));
   const order = { live: 0, closed: 1, loading: 2, nofeed: 3 };
   list.sort((a, b) => order[status(a.i)] - order[status(b.i)] || a.i - b.i);
-  $("pkTabs").innerHTML = [-1, ...Q.CLASSES.keys()].map((c) => `<button data-c="${c}" class="${c === cls ? "on" : ""}">${c < 0 ? "All" : Q.CLASSES[c]} <span class="mono">${c < 0 ? MK.length : MK.filter((m) => m.cls === c).length}</span></button>`).join("");
+  $("pkTabs").innerHTML = [-1, ...Q.CLASSES.keys()].filter((c) => c < 0 || shown().some((m) => m.cls === c)).map((c) => `<button data-c="${c}" class="${c === cls ? "on" : ""}">${c < 0 ? "All" : Q.CLASSES[c]} <span class="mono">${c < 0 ? shown().length : shown().filter((m) => m.cls === c).length}</span></button>`).join("");
   $("pkRows").innerHTML = list.map((m) => {
     const s = status(m.i), qv = quoteOf(m.i), oi = S.mkts[m.i];
     return `<tr data-m="${m.i}" class="${s}${m.i === S.m ? " cur" : ""}"><td><b>${esc(m.sym)}</b><span class="nm">${esc(m.name)}</span></td><td class="mono r">${qv ? fmtQuote(m, qv) : "—"}</td><td class="mono r dim">${maxLevOf(m.i)}×</td><td class="mono r dim">${oi && (oi.long || oi.short) ? fmtUsd((oi.long + oi.short) * (S.prices[m.i] || oi.price), 0) : "—"}</td><td class="r"><span class="st ${s}">${STATUS[s]}</span></td></tr>`;
   }).join("") || `<tr><td colspan="5" class="dim">No market matches “${esc(q)}”.</td></tr>`;
-  const live = MK.filter((m) => status(m.i) === "live").length, nofeed = MK.filter((m) => status(m.i) === "nofeed").length;
-  $("pkFoot").textContent = `${live} trading now · ${MK.length - live - nofeed} closed for the session · ${nofeed} listed, awaiting Pyth feed access`;
+  const live = MK.filter((m) => status(m.i) === "live").length;
+  $("pkFoot").textContent = `${live} trading now · ${shown().length - live} closed for the session (stocks, FX and metals follow market hours)`;
 }
 function openPicker() { $("picker").showModal(); S.pick.q = ""; $("pkSearch").value = ""; renderPicker(); setTimeout(() => $("pkSearch").focus(), 30); }
 function selectMarket(i) { S.m = i; $("size").value = ""; history.replaceState(null, "", `?m=${encodeURIComponent(MK[i].sym)}${location.hash}`); render(); loadChart(); }

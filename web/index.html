@@ -49,7 +49,7 @@
   <div class="hero-inner">
     <p class="eyebrow" data-reveal>Post-quantum perpetuals · <b>Solana devnet</b></p>
     <h1 class="display split" id="heroTitle">Perps that outlast <em>Q&#8209;Day.</em></h1>
-    <p class="lede" data-reveal style="transition-delay:.35s">Trade 168 perpetuals, from bitcoin and the top-100 coins to gold, euro, the S&amp;P 500 and Nvidia, from an account no ed25519 key controls. Every order is signed with a hash-based one-time key, and the program checks that signature on-chain.</p>
+    <p class="lede" data-reveal style="transition-delay:.35s">Trade perpetuals on bitcoin, ether, SOL, gold, the euro, the S&amp;P 500 and Tesla, from an account no ed25519 key controls. Every order is signed with a hash-based one-time key, and the program checks that signature on-chain.</p>
     <div class="cta" data-reveal style="transition-delay:.5s">
       <a class="btn ember" href="/app">Open a quantum vault <span class="arr">→</span></a>
       <a class="btn" href="#chain">Watch a signature</a>
@@ -142,7 +142,7 @@
   <div class="engine-grid">
     <h2 class="h2 split">A real perp book, <em>not a demo.</em></h2>
     <table class="spec" data-reveal>
-      <tr><th>Markets</th><td>168 perpetuals: top-100 crypto, 8 FX majors, gold, silver, platinum, WTI &amp; Brent, S&amp;P 500, Dow, Nasdaq-100, 48 large-cap US stocks · one account per market, up to 8 positions per vault</td></tr>
+      <tr><th>Markets</th><td>17 perpetuals live: BTC, ETH, SOL, JitoSOL, BNB, XRP, DOGE, HYPE, PYTH, EUR/USD, USD/JPY, USD/CNH, gold, silver, S&amp;P 500 (VOO), Nasdaq-100 (QQQ), Tesla · 170 listed on-chain, each switches on when its Pyth feed is licensed · up to 8 positions per vault</td></tr>
       <tr><th>Pricing</th><td>Pyth Pro signed prices, verified on-chain through the ed25519 precompile · 30-second freshness · closed sessions can't trade</td></tr>
       <tr><th>Margin</th><td>Cross-margin, SOL collateral</td></tr>
       <tr><th>Leverage</th><td>Up to 20×, 2.5% maintenance</td></tr>
@@ -164,7 +164,7 @@
     <li><b>Devnet, unaudited.</b> Built during the Solana Perps &amp; Prediction Markets hackathon.</li>
     <li><b>24-byte chains.</b> ~192-bit classical, ~96-bit quantum preimage security: a trade-off to fit Solana's 1,232-byte transaction.</li>
     <li><b>Your custody, not the chain.</b> Validators, the oracle and the pool admin still run on ed25519.</li>
-    <li><b>Not yet:</b> funding rates, LP shares, and feed access for every listed market (this devnet key covers 15 of 168).</li>
+    <li><b>Not yet:</b> funding rates, LP shares, and Pyth feed licences for the rest of the 170 listed markets.</li>
   </ul>
 </section>
 

@@ -28,7 +28,7 @@ On Solana your address *is* your ed25519 public key. Shor's algorithm turns a pu
 
 ## Perp engine
 
-**168 markets**, each its own `PDA("mkt", idx)` listed by the admin:
+**17 markets live, 170 listed.** Each market is its own `PDA("mkt", idx)` listed by the admin. The app shows only markets the deployment's Pyth Pro key can price (checked every 10 minutes), so the rest switch on as soon as their feeds are licensed. Live today: BTC, ETH, SOL, JitoSOL, BNB, XRP, DOGE, HYPE, PYTH, EUR/USD, USD/JPY, USD/CNH, gold, silver, VOO, QQQ, TSLA. The full listing:
 
 | Class | Markets | Max leverage |
 |---|---|---|
@@ -76,7 +76,7 @@ Deposits are plain system transfers to the account PDA.
 ```bash
 # program (Agave 2.x+ toolchain)
 cd program && cargo build-sbf && solana program deploy target/deploy/qday_perps.so
-# pool, 168 markets and the lookup table (idempotent)
+# pool, markets and the lookup table (idempotent)
 npm i && node scripts/markets.mjs lazer-symbols.json coingecko-top250.json   # optional: rebuild the list
 PYTH_PRO_KEY=... node scripts/setup.mjs ~/.config/solana/id.json
 PYTH_PRO_KEY=... node scripts/e2e.mjs ~/.config/solana/id.json
@@ -87,7 +87,7 @@ PYTH_PRO_KEY=... node scripts/e2e.mjs ~/.config/solana/id.json
 
 - Only the markets you hold (plus SOL, which prices collateral) are priced in each order, so a stale feed elsewhere never blocks you.
 - Devnet, not audited.
-- All 168 markets are listed on-chain, but this deployment's Pyth Pro trial key is entitled to 15 feeds. The others show "awaiting feed access" until the subscription is widened; no code change needed.
+- The current Pyth Pro key licenses 17 of the 170 listed feeds; the other markets stay hidden until it covers them.
 - 24-byte chains give about 192-bit classical and about 96-bit quantum preimage security. That's a deliberate trade-off to fit Solana's transaction size limit.
 - The pool admin, the oracle and the validators are still ed25519. Shorproof protects *user custody*, not the whole chain.
 - No funding rate and no LP shares yet. The pool is seeded by the deployer.

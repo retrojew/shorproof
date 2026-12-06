@@ -44,9 +44,12 @@ add("FX.USDXY", "DXY", "US dollar index", "index", 15, 1500);
 for (const [s, name] of [["SPY", "S&P 500 ETF"], ["QQQ", "Nasdaq-100 ETF"], ["DIA", "Dow Jones ETF"], ["IWM", "Russell 2000 ETF"]]) add(`Equity.US.${s}/USD`, s, name, "index", 15, 2000);
 const eqs = "AAPL MSFT NVDA GOOGL AMZN META TSLA AVGO JPM V LLY WMT ORCL MA NFLX XOM COST UNH HD PG JNJ BAC ABBV KO AMD PLTR CRM MCD CSCO IBM GS INTC UBER COIN MSTR HOOD DIS PEP ADBE QCOM TXN MU SHOP ARM CRWD PYPL NKE BA".split(" ");
 for (const s of eqs) add(`Equity.US.${s}/USD`, s, by.get(`Equity.US.${s}/USD`)?.description.replace(/ \/ US DOLLAR$/i, ""), "equity", 5, 1000);
+// added after the first listing (indices are on-chain ids, so new markets go last)
+const late = [["Equity.US.VOO/USD", "VOO", "Vanguard S&P 500 ETF", "index", 15, 2000], ["Crypto.JITOSOL/USD", "JITOSOL", "Jito staked SOL", "crypto", 10, 1500]];
 const tidy = (n) => n.replace(/ \/ US DOLLAR$/i, "").replace(/\b(INC|CORP|CO|LTD|PLC|CLASS [A-Z]|COM|HOLDINGS?|GROUP|N\.V\.|S\.A\.)\b\.?,?/gi, "").replace(/[,.]+\s*$/, "").replace(/\s+/g, " ").trim()
   .replace(/\b([A-Z])([A-Z]+)\b/g, (w, a, b) => (w.length > 3 ? a + b.toLowerCase() : w));
 for (const m of out) if (m.cls === "equity") m.name = tidy(m.name || m.sym);
+for (const a of late) add(...a);
 // live = this deployment's Pyth Pro key can fetch signed prices for the feed (PYTH_PRO_KEY)
 if (process.env.PYTH_PRO_KEY) {
   let i = 0;
